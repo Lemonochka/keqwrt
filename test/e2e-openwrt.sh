@@ -74,9 +74,10 @@ sed -i 's/\r$//' build.sh pack.sh openwrt/build-packages.sh test/run.sh
 SKIP_BUILD="${SKIP_BUILD:-0}" bash openwrt/build-packages.sh arm64 armv7 mipsle mips amd64
 
 # Verify .ipk structure
+VER="$(tr -d ' \r\n' < VERSION)"
 TMP_IPK="$(mktemp -d)"
 trap 'rm -rf "$TMP_IPK"' EXIT
-tar -xzf dist/luci-app-keqwrt_0.1.0_all.ipk -C "$TMP_IPK"
+tar -xzf "dist/luci-app-keqwrt_${VER}_all.ipk" -C "$TMP_IPK"
 test -f "$TMP_IPK/debian-binary" && test -f "$TMP_IPK/control.tar.gz" && test -f "$TMP_IPK/data.tar.gz"
 echo "  .ipk structure verified"
 

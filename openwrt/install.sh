@@ -6,7 +6,7 @@ set -e
 
 SRC="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo ".")"
-VER="${KEQWRT_VERSION:-0.1.0}"
+VER="${KEQWRT_VERSION:-0.1.1}"
 
 detect_arch() {
 	M=$(uname -m)
