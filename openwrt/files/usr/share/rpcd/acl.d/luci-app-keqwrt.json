@@ -1,0 +1,40 @@
+{
+	"luci-app-keqwrt": {
+		"description": "Grant access to keqwrt VPN control",
+		"read": {
+			"ubus": {
+				"luci.keqwrt": [
+					"get_overview",
+					"poll_status",
+					"check_domain",
+					"connections",
+					"conn_detail",
+					"logs"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.keqwrt": [
+					"toggle_vpn",
+					"pick_server",
+					"set_auto",
+					"add_input",
+					"refresh_sub",
+					"del_sub",
+					"del_server",
+					"ping_servers",
+					"set_routing",
+					"toggle_route",
+					"move_route",
+					"add_rule",
+					"cycle_rule",
+					"del_rule",
+					"set_device",
+					"set_settings",
+					"update_lists"
+				]
+			}
+		}
+	}
+}

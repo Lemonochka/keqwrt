@@ -1,0 +1,1439 @@
+'use strict';
+'require view';
+'require rpc';
+'require poll';
+'require ui';
+
+var callGetOverview = rpc.declare({ object: 'luci.keqwrt', method: 'get_overview' });
+var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status' });
+var callToggleVpn   = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_vpn', params: ['on'] });
+var callPickServer  = rpc.declare({ object: 'luci.keqwrt', method: 'pick_server', params: ['id'] });
+var callSetAuto     = rpc.declare({ object: 'luci.keqwrt', method: 'set_auto', params: ['subId', 'auto'] });
+var callAddInput    = rpc.declare({ object: 'luci.keqwrt', method: 'add_input', params: ['text'] });
+var callRefreshSub  = rpc.declare({ object: 'luci.keqwrt', method: 'refresh_sub', params: ['id'] });
+var callDelSub      = rpc.declare({ object: 'luci.keqwrt', method: 'del_sub', params: ['id'] });
+var callDelServer   = rpc.declare({ object: 'luci.keqwrt', method: 'del_server', params: ['id'] });
+var callPingServers = rpc.declare({ object: 'luci.keqwrt', method: 'ping_servers', params: ['subId', 'async'] });
+var callSetRouting  = rpc.declare({ object: 'luci.keqwrt', method: 'set_routing', params: ['finalOut', 'presetId', 'on'] });
+var callToggleRoute = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_route', params: ['id', 'on'] });
+var callMoveRoute   = rpc.declare({ object: 'luci.keqwrt', method: 'move_route', params: ['id', 'dir', 'beforeId'] });
+var callAddRule     = rpc.declare({ object: 'luci.keqwrt', method: 'add_rule', params: ['target', 'out'] });
+var callCycleRule   = rpc.declare({ object: 'luci.keqwrt', method: 'cycle_rule', params: ['id'] });
+var callDelRule     = rpc.declare({ object: 'luci.keqwrt', method: 'del_rule', params: ['id'] });
+var callCheckDomain = rpc.declare({ object: 'luci.keqwrt', method: 'check_domain', params: ['query'] });
+var callSetDevice   = rpc.declare({ object: 'luci.keqwrt', method: 'set_device', params: ['id', 'mode'] });
+var callConnections = rpc.declare({ object: 'luci.keqwrt', method: 'connections' });
+var callConnDetail  = rpc.declare({ object: 'luci.keqwrt', method: 'conn_detail', params: ['id'] });
+var callSetSettings = rpc.declare({ object: 'luci.keqwrt', method: 'set_settings', params: ['dnsProxy', 'dnsDirect', 'hijackDns', 'killswitch', 'ipv6'] });
+var callLogs        = rpc.declare({ object: 'luci.keqwrt', method: 'logs' });
+var callUpdateLists = rpc.declare({ object: 'luci.keqwrt', method: 'update_lists' });
+
+var CSS = `
+.keq-root {
+	font-variant-numeric: tabular-nums;
+	font-size: 13.5px;
+	line-height: 1.42;
+	max-width: 920px;
+	margin: 0 auto;
+	padding-top: 4px;
+}
+.keq-dark {
+	--panel: var(--background-color-high, #222222);
+	--panel-head: var(--background-color-medium, #282828);
+	--row: var(--background-color-medium, #262626);
+	--row-hover: var(--background-color-low, #2d2d2d);
+	--ctrl: var(--background-color-high, #1e1e1e);
+	--btn: var(--background-color-low, #2c2c2c);
+	--btn-bg: linear-gradient(var(--background-color-high, #222), var(--background-color-high, #222) 25%, var(--background-color-low, #2c2c2c));
+	--btn-hover: var(--background-color-low, #2e2e2e);
+	--border: var(--border-color-low, #333333);
+	--border-med: var(--border-color-medium, #3d3d3d);
+	--border-strong: var(--border-color-high, #555555);
+	--txt: var(--text-color-high, #e5e5e5);
+	--muted: var(--text-color-medium, #8f8f8f);
+	--pri: var(--primary-color-high, #4da1c0);
+	--pri-med: var(--primary-color-medium, #448da6);
+	--sel-bg: rgba(77, 161, 192, 0.14);
+	--green: var(--success-color-high, #00a66c);
+	--green-bg: rgba(0, 166, 108, 0.14);
+	--amber: var(--warn-color-high, #a69461);
+	--red: var(--error-color-high, #d15653);
+	--red-bg: rgba(209, 86, 83, 0.12);
+	color: var(--txt);
+}
+.keq-light {
+	--panel: var(--background-color-high, #ffffff);
+	--panel-head: var(--background-color-medium, #f8f9fb);
+	--row: var(--background-color-medium, #f6f7f9);
+	--row-hover: var(--background-color-low, #eef0f4);
+	--ctrl: var(--background-color-high, #ffffff);
+	--btn: var(--background-color-low, #f0f0f0);
+	--btn-bg: linear-gradient(var(--background-color-high, #fff), var(--background-color-high, #fff) 25%, var(--background-color-low, #f0f0f0));
+	--btn-hover: var(--background-color-low, #ebebeb);
+	--border: var(--border-color-low, #e2e2e2);
+	--border-med: var(--border-color-medium, #dcdcdc);
+	--border-strong: var(--border-color-high, #cccccc);
+	--txt: var(--text-color-high, #22252a);
+	--muted: var(--text-color-medium, #666d77);
+	--pri: var(--primary-color-high, #1976d2);
+	--pri-med: var(--primary-color-medium, #1564c0);
+	--sel-bg: rgba(25, 118, 210, 0.09);
+	--green: var(--success-color-high, #00ac59);
+	--green-bg: rgba(0, 172, 89, 0.11);
+	--amber: var(--warn-color-high, #b58900);
+	--red: var(--error-color-high, #e8210d);
+	--red-bg: rgba(232, 33, 13, 0.10);
+	color: var(--txt);
+}
+/* Подавляем глобальный голубой box-shadow и word-break от cascade.css на внутренних элементах */
+.keq-root button,
+.keq-root button:hover,
+.keq-root button:focus,
+.keq-root button:active {
+	word-break: normal;
+	box-shadow: none;
+}
+.keq-stack > * + * { margin-top: 12px; }
+.keq-box {
+	background: var(--panel);
+	border: 1px solid var(--border-med);
+	border-radius: 4px;
+	overflow: hidden;
+}
+.keq-head {
+	padding: 8px 14px;
+	background: var(--panel-head);
+	border-bottom: 1px solid var(--border);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--muted);
+}
+.keq-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	gap: 3px;
+	border-bottom: 1px solid var(--border-med);
+	margin-bottom: 14px;
+}
+.keq-tab {
+	padding: 6px 12px;
+	font-size: 13px;
+	font-weight: 400;
+	line-height: 18px;
+	color: var(--muted);
+	background: linear-gradient(var(--row-hover) 90%, var(--border-med) 100%);
+	border: 1px solid var(--border-med);
+	border-bottom: none;
+	border-radius: 4px 4px 0 0;
+	margin-bottom: -1px;
+	cursor: pointer;
+	text-decoration: none !important;
+}
+.keq-tab:hover {
+	color: var(--txt);
+	background: var(--panel);
+	border-color: var(--border-med) !important;
+}
+.keq-tab.active,
+.keq-tab.active:hover {
+	background: var(--panel);
+	color: var(--pri);
+	font-weight: 600;
+	border-color: var(--border-med) !important;
+	padding-bottom: 7px;
+}
+/* Кнопки по образцу штатного .cbi-button в OpenWrt: нейтральный фон + цвет контура и текста */
+.keq-btn {
+	height: 28px;
+	padding: 0 12px;
+	border-radius: 4px;
+	border: 1px solid var(--border-strong);
+	background: var(--btn-bg);
+	color: var(--txt);
+	font-size: 13px;
+	font-weight: 400;
+	line-height: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	cursor: pointer;
+	white-space: nowrap;
+}
+.keq-btn:hover {
+	background: var(--btn-hover);
+	border-color: var(--txt) !important;
+}
+.keq-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
+.keq-btn-pri {
+	color: var(--pri);
+	border-color: var(--pri);
+}
+.keq-btn-pri:hover {
+	background: var(--sel-bg);
+	border-color: var(--pri) !important;
+}
+.keq-btn-add {
+	color: var(--green);
+	border-color: var(--green);
+}
+.keq-btn-add:hover {
+	background: var(--green-bg);
+	border-color: var(--green) !important;
+}
+.keq-btn-stop {
+	color: var(--red);
+	border-color: var(--red);
+}
+.keq-btn-stop:hover {
+	background: var(--red-bg);
+	border-color: var(--red) !important;
+}
+.keq-ibtn {
+	width: 28px;
+	height: 28px;
+	border-radius: 4px;
+	border: 1px solid var(--border-med);
+	background: var(--btn-bg);
+	color: var(--muted);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+}
+.keq-ibtn:hover {
+	background: var(--btn-hover);
+	border-color: var(--border-strong) !important;
+	color: var(--txt);
+}
+.keq-input {
+	height: 30px;
+	padding: 0 10px;
+	border-radius: 3px;
+	border: 1px solid var(--border-strong);
+	background: var(--ctrl);
+	color: var(--txt);
+	font-size: 13px;
+	outline: none;
+	box-sizing: border-box;
+	box-shadow: none !important;
+}
+.keq-input:focus {
+	border-color: var(--pri) !important;
+}
+.keq-seg {
+	display: inline-flex;
+	border: 1px solid var(--border-strong);
+	border-radius: 4px;
+	overflow: hidden;
+	background: var(--ctrl);
+}
+.keq-seg > button {
+	height: 26px;
+	padding: 0 10px;
+	font-size: 12.5px;
+	font-weight: 400;
+	color: var(--muted);
+	background: transparent;
+	border: 0 !important;
+	border-right: 1px solid var(--border-med) !important;
+	cursor: pointer;
+	white-space: nowrap;
+}
+.keq-seg > button:last-child { border-right: 0 !important; }
+.keq-seg > button:hover:not(.on) { color: var(--txt); background: var(--row-hover); }
+.keq-seg > button.on {
+	background: var(--sel-bg);
+	color: var(--pri);
+	font-weight: 600;
+}
+.keq-switch {
+	position: relative;
+	width: 34px;
+	height: 18px;
+	border-radius: 9px;
+	background: var(--row-hover);
+	border: 1px solid var(--border-strong) !important;
+	cursor: pointer;
+	flex-shrink: 0;
+	padding: 0;
+}
+.keq-switch::after {
+	content: "";
+	position: absolute;
+	top: 2px;
+	left: 2px;
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background: var(--muted);
+	transition: transform 140ms ease, background-color 140ms ease;
+}
+.keq-switch.on {
+	background: var(--sel-bg);
+	border-color: var(--pri) !important;
+}
+.keq-switch.on::after {
+	transform: translateX(16px);
+	background: var(--pri);
+}
+.keq-srv-grid {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 6px;
+	padding: 10px;
+}
+@media (max-width: 680px) {
+	.keq-srv-grid { grid-template-columns: 1fr; }
+	.keq-hide-sm { display: none !important; }
+	.keq-stack-sm { flex-direction: column !important; align-items: stretch !important; }
+}
+.keq-srv-card {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 12px;
+	border-radius: 4px;
+	border: 0;
+	background: var(--row);
+	color: var(--txt);
+	text-align: left;
+	cursor: pointer;
+	width: 100%;
+	box-sizing: border-box;
+	overflow: hidden;
+}
+.keq-srv-card:hover { background: var(--row-hover); }
+.keq-srv-card.sel { background: var(--sel-bg); }
+.keq-srv-card.sel::before {
+	content: "";
+	position: absolute;
+	left: 0; top: 0; bottom: 0;
+	width: 3px;
+	background: var(--pri);
+}
+.keq-srv-card.dead { opacity: 0.48; }
+.keq-tag {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 5px;
+	border-radius: 3px;
+	font-size: 10.5px;
+	line-height: 14px;
+	font-weight: 700;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	background: rgba(128, 128, 128, 0.14);
+}
+.keq-rows > .keq-row {
+	padding: 9px 14px;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	border-bottom: 1px solid var(--border);
+}
+.keq-rows > .keq-row:last-child { border-bottom: 0; }
+.keq-rrow { transition: background-color 120ms ease, opacity 120ms ease; }
+.keq-rrow.off .keq-rtitle { opacity: 0.48; }
+.keq-rrow.dragging { opacity: 0.4; }
+.keq-rrow.drop-above { box-shadow: inset 0 2px 0 var(--pri); }
+.keq-rrow.drop-below { box-shadow: inset 0 -2px 0 var(--pri); }
+.keq-grip {
+	color: var(--muted);
+	cursor: grab;
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 4px 2px 0;
+	opacity: 0.65;
+	user-select: none;
+}
+.keq-grip:hover { opacity: 1; color: var(--txt); }
+.keq-step-btn {
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border-radius: 3px;
+	border: 1px solid transparent;
+	background: transparent;
+	color: var(--muted);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+}
+.keq-step-btn:hover:not(:disabled) {
+	background: var(--btn-hover);
+	border-color: var(--border-med) !important;
+	color: var(--txt);
+}
+.keq-step-btn:disabled { opacity: 0.22; cursor: default; pointer-events: none; }
+.keq-conn {
+	position: relative;
+	display: block;
+	width: 100%;
+	box-sizing: border-box;
+	text-align: left;
+	padding: 8px 12px 8px 14px;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	color: inherit;
+	cursor: pointer;
+	overflow: hidden;
+}
+.keq-conn:hover { background: var(--row-hover); border-color: var(--border-strong) !important; }
+.keq-conn::before {
+	content: "";
+	position: absolute;
+	left: 0; top: 0; bottom: 0;
+	width: 3px;
+	background: var(--edge);
+}
+.keq-modal-bg {
+	position: fixed;
+	inset: 0;
+	z-index: 1100;
+	background: rgba(0, 0, 0, 0.58);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 16px;
+}
+.keq-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.keq-root.keq-busy [data-act] { pointer-events: none; }
+.keq-root.keq-busy [data-act="toggle-vpn"] { opacity: 0.55; }
+.keq-ibtn.keq-pinging { color: var(--pri); border-color: var(--pri); }
+`;
+
+var ICONS = {
+	power: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>',
+	plus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+	refresh: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+	bolt: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z"/></svg>',
+	chev: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
+	up: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>',
+	down: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
+	grip: '<svg width="12" height="14" viewBox="0 0 12 16" fill="currentColor"><circle cx="3.5" cy="3" r="1.3"/><circle cx="8.5" cy="3" r="1.3"/><circle cx="3.5" cy="8" r="1.3"/><circle cx="8.5" cy="8" r="1.3"/><circle cx="3.5" cy="13" r="1.3"/><circle cx="8.5" cy="13" r="1.3"/></svg>',
+	close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
+	check: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>',
+	tv: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+	laptop: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
+	phone: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>',
+	game: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>',
+	lan: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M5 16v-4h14v4M12 8v4"/></svg>'
+};
+
+var FLAG_SVGS = {
+	FI: '<svg viewBox="0 0 20 14"><rect width="20" height="14" fill="#fff"/><rect y="5" width="20" height="4" fill="#003580"/><rect x="5.5" width="4" height="14" fill="#003580"/></svg>',
+	DE: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#111"/><rect y="4.7" width="20" height="4.6" fill="#dd0000"/><rect y="9.3" width="20" height="4.7" fill="#ffce00"/></svg>',
+	SE: '<svg viewBox="0 0 20 14"><rect width="20" height="14" fill="#006aa7"/><rect y="5.2" width="20" height="3.6" fill="#fecc02"/><rect x="5.5" width="3.6" height="14" fill="#fecc02"/></svg>',
+	PL: '<svg viewBox="0 0 20 14"><rect width="20" height="7" fill="#fff"/><rect y="7" width="20" height="7" fill="#dc143c"/></svg>',
+	NL: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#ae1c28"/><rect y="4.7" width="20" height="4.6" fill="#fff"/><rect y="9.3" width="20" height="4.7" fill="#21468b"/></svg>',
+	FR: '<svg viewBox="0 0 20 14"><rect width="6.7" height="14" fill="#002395"/><rect x="6.7" width="6.6" height="14" fill="#fff"/><rect x="13.3" width="6.7" height="14" fill="#ed2939"/></svg>',
+	RU: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#fff"/><rect y="4.7" width="20" height="4.6" fill="#0039a6"/><rect y="9.3" width="20" height="4.7" fill="#d52b1e"/></svg>',
+	EE: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#0072ce"/><rect y="4.7" width="20" height="4.6" fill="#000"/><rect y="9.3" width="20" height="4.7" fill="#fff"/></svg>',
+	LV: '<svg viewBox="0 0 20 14"><rect width="20" height="14" fill="#9e3039"/><rect y="5.4" width="20" height="3.2" fill="#fff"/></svg>',
+	LT: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#fdb913"/><rect y="4.7" width="20" height="4.6" fill="#006a44"/><rect y="9.3" width="20" height="4.7" fill="#c1272d"/></svg>',
+	AT: '<svg viewBox="0 0 20 14"><rect width="20" height="4.7" fill="#ed2939"/><rect y="4.7" width="20" height="4.6" fill="#fff"/><rect y="9.3" width="20" height="4.7" fill="#ed2939"/></svg>',
+	US: '<svg viewBox="0 0 20 14"><rect width="20" height="14" fill="#b22234"/><rect y="2" width="20" height="2" fill="#fff"/><rect y="6" width="20" height="2" fill="#fff"/><rect y="10" width="20" height="2" fill="#fff"/><rect width="9" height="8" fill="#3c3b6e"/></svg>',
+	GB: '<svg viewBox="0 0 20 14"><rect width="20" height="14" fill="#012169"/><path d="M0 0L20 14M20 0L0 14" stroke="#fff" stroke-width="2.4"/><rect y="5" width="20" height="4" fill="#fff"/><rect x="8" width="4" height="14" fill="#fff"/><rect y="5.8" width="20" height="2.4" fill="#c8102e"/><rect x="8.8" width="2.4" height="14" fill="#c8102e"/></svg>'
+};
+
+function esc(s) {
+	return String(s == null ? '' : s).replace(/[&<>"']/g, function(m) {
+		return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m];
+	});
+}
+
+function flagHtml(code) {
+	var c = (code || '').toUpperCase();
+	if (FLAG_SVGS[c]) {
+		return '<span style="display:inline-block;width:20px;height:14px;border-radius:2px;overflow:hidden;flex-shrink:0;box-shadow:0 0 0 1px rgba(128,128,128,0.28)">' + FLAG_SVGS[c] + '</span>';
+	}
+	if (c.length === 2) {
+		return '<span class="keq-mono" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:14px;border-radius:2px;background:var(--btn);color:var(--muted);font-size:9.5px;font-weight:700;flex-shrink:0">' + esc(c) + '</span>';
+	}
+	return '<span style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:14px;border-radius:2px;background:var(--btn);color:var(--muted);flex-shrink:0">' + ICONS.lan + '</span>';
+}
+
+function fmtBytes(n, rate) {
+	var v = Number(n || 0);
+	var suf = rate ? '/с' : '';
+	if (v < 1024) return v + ' Б' + suf;
+	if (v < 1048576) return (v / 1024).toFixed(v < 10240 ? 1 : 0).replace('.', ',') + ' КБ' + suf;
+	if (v < 1073741824) return (v / 1048576).toFixed(1).replace('.', ',') + ' МБ' + suf;
+	return (v / 1073741824).toFixed(1).replace('.', ',') + ' ГБ' + suf;
+}
+
+function fmtGiB(bytes) {
+	return (Number(bytes || 0) / 1073741824).toFixed(1).replace('.', ',');
+}
+
+function fmtUptime(sec) {
+	var s = Math.max(0, Math.floor(Number(sec || 0)));
+	var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+	return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(x).padStart(2, '0');
+}
+
+function pingColor(ms) {
+	if (ms == null) return 'var(--muted)';
+	return ms < 65 ? 'var(--green)' : ms < 95 ? 'var(--amber)' : 'var(--red)';
+}
+
+function detectDarkTheme() {
+	var dm = document.documentElement.getAttribute('data-darkmode');
+	if (dm === 'true') return true;
+	if (dm === 'false') return false;
+	var bg = window.getComputedStyle(document.body).backgroundColor || '';
+	var m = bg.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+	if (m) {
+		var lum = (0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])) / 255;
+		return lum < 0.5;
+	}
+	return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+return view.extend({
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null,
+
+	load: function() {
+		return callGetOverview();
+	},
+
+	render: function(initial) {
+		var self = this;
+		if (initial && initial.ok === false && initial.error) {
+			ui.addNotification(null, E('p', initial.error), 'danger');
+		}
+
+		var styleEl = E('style', {}, CSS);
+		var root = E('div', { 'class': 'keq-root ' + (detectDarkTheme() ? 'keq-dark' : 'keq-light') });
+		var tabsEl = E('div', { 'class': 'keq-tabs' });
+		var bodyEl = E('div', { 'class': 'keq-stack' });
+		var modalHost = E('div');
+		root.appendChild(tabsEl);
+		root.appendChild(bodyEl);
+		root.appendChild(modalHost);
+
+		var vm = {
+			tab: 'servers',
+			busy: false,
+			pinging: !!(initial && initial.pinging),
+			pingRev: (initial && initial.pingRev) || 0,
+			idleTick: 0,
+			data: initial && initial.state ? initial : {
+				state: { vpnOn: false, auto: true, finalOut: 'direct', dnsProxy: 'https://1.1.1.1/dns-query', dnsDirect: 'dhcp', hijackDns: true, killswitch: true, ipv6: false, presets: [], rules: [], subs: [] },
+				live: { running: false, uptime: 0, rxBps: 0, txBps: 0, rxTotal: 0, txTotal: 0 },
+				devices: [],
+				coreVersion: ''
+			},
+			folded: {},
+			ruleQuery: '',
+			ruleOut: 'proxy',
+			ruleHint: null,
+			connFilter: '',
+			conns: [],
+			logsText: 'Загрузка…',
+			checkTimer: null
+		};
+
+		var obs = new MutationObserver(function() {
+			var cls = 'keq-root ' + (detectDarkTheme() ? 'keq-dark' : 'keq-light');
+			if (vm.busy) cls += ' keq-busy';
+			root.className = cls;
+		});
+		obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-darkmode', 'class'] });
+
+		function copyTextFallback(text) {
+			if (navigator.clipboard && window.isSecureContext) {
+				return navigator.clipboard.writeText(text).catch(function() {
+					return legacyCopy(text);
+				});
+			}
+			return Promise.resolve(legacyCopy(text));
+		}
+
+		function legacyCopy(text) {
+			var ta = document.createElement('textarea');
+			ta.value = text;
+			ta.setAttribute('readonly', '');
+			ta.style.position = 'fixed';
+			ta.style.left = '-9999px';
+			ta.style.top = '0';
+			document.body.appendChild(ta);
+			ta.focus();
+			ta.select();
+			try { document.execCommand('copy'); } catch (_) {}
+			document.body.removeChild(ta);
+		}
+
+		function allServers() {
+			var out = [];
+			(vm.data.state.subs || []).forEach(function(sub) {
+				(sub.servers || []).forEach(function(s) { out.push(s); });
+			});
+			return out;
+		}
+
+		function curServer() {
+			var list = allServers();
+			for (var i = 0; i < list.length; i++) {
+				if (list[i].id === vm.data.state.serverId) return list[i];
+			}
+			return list[0] || null;
+		}
+
+		function runRpc(promise) {
+			vm.busy = true;
+			root.classList.add('keq-busy');
+			return promise.then(function(res) {
+				vm.busy = false;
+				root.classList.remove('keq-busy');
+				if (res && res.ok === false && res.error) {
+					ui.addNotification(null, E('p', res.error), 'warning');
+				} else if (res && res.state) {
+					vm.data = res;
+					vm.pinging = !!res.pinging;
+					if (res.pingRev != null) vm.pingRev = res.pingRev;
+				}
+				renderAll();
+				return res;
+			}).catch(function(err) {
+				vm.busy = false;
+				root.classList.remove('keq-busy');
+				ui.addNotification(null, E('p', String(err)), 'danger');
+				renderAll();
+			});
+		}
+
+		function renderTabs() {
+			var items = [
+				['servers', 'Серверы'],
+				['routing', 'Маршруты'],
+				['devices', 'Устройства'],
+				['conns', 'Соединения'],
+				['settings', 'Настройки']
+			];
+			var addBtn = vm.tab === 'servers'
+				? '<button type="button" data-act="open-add" class="keq-btn keq-btn-pri" style="height:28px;padding:0 10px;font-size:12px;margin-left:auto;margin-bottom:4px">' + ICONS.plus + '<span>Добавить</span></button>'
+				: '';
+			tabsEl.innerHTML = items.map(function(it) {
+				return '<button type="button" data-tab="' + it[0] + '" class="keq-tab ' + (vm.tab === it[0] ? 'active' : '') + '">' + it[1] + '</button>';
+			}).join('') + addBtn;
+		}
+
+		function renderServers() {
+			var st = vm.data.state;
+			var live = vm.data.live || {};
+			var srv = curServer();
+			var running = st.vpnOn && live.running;
+
+			var statusHtml =
+				'<section class="keq-box"><div style="padding:13px 14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px" class="keq-stack-sm">' +
+					'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;min-width:0">' +
+						(srv ? (
+							'<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+								flagHtml(srv.flag) +
+								'<span style="font-weight:600;font-size:14px">' + esc(srv.name) + '</span>' +
+								'<span class="keq-tag" style="color:var(--muted)">' + esc(srv.proto) + '</span>' +
+								'<span class="keq-mono" style="font-size:12px;font-weight:600;color:' + pingColor(srv.ping) + '">' + (srv.ping != null ? srv.ping + ' мс' : 'N/A') + '</span>' +
+							'</div>'
+						) : '<span style="color:var(--muted);font-size:13px">Нет серверов</span>') +
+						(running ? '<span id="keq-uptime" class="keq-mono" style="font-size:12px;color:var(--muted)">' + fmtUptime(live.uptime) + '</span>' : '') +
+					'</div>' +
+					'<div style="display:flex;align-items:center;justify-content:space-between;gap:14px">' +
+						(running ? (
+							'<div id="keq-rates" class="keq-mono" style="display:flex;align-items:center;gap:12px;font-size:12px;color:var(--muted)">' +
+								'<span>RX <strong style="color:var(--txt)">' + fmtBytes(live.rxBps, true) + '</strong></span>' +
+								'<span>TX <strong style="color:var(--txt)">' + fmtBytes(live.txBps, true) + '</strong></span>' +
+								'<span class="keq-hide-sm">Σ ' + fmtBytes((live.rxTotal || 0) + (live.txTotal || 0), false) + '</span>' +
+							'</div>'
+						) : '') +
+						'<button type="button" data-act="toggle-vpn" ' + (vm.busy ? 'disabled' : '') + ' class="keq-btn ' + (st.vpnOn ? 'keq-btn-stop' : 'keq-btn-pri') + '">' +
+							ICONS.power + '<span>' + (st.vpnOn ? 'Остановить' : 'Запустить') + '</span>' +
+						'</button>' +
+					'</div>' +
+				'</div></section>';
+
+			var subsHtml = (st.subs || []).filter(function(sub) {
+				return sub.url || (sub.servers && sub.servers.length > 0);
+			}).map(function(sub) {
+				var folded = !!vm.folded[sub.id];
+				var pct = sub.totalBytes > 0 ? Math.min(100, Math.round((sub.usedBytes || 0) * 100 / sub.totalBytes)) : 0;
+				return '<section class="keq-box">' +
+					'<div class="keq-head" style="' + (folded ? 'border-bottom:0' : '') + '">' +
+						'<button type="button" data-act="fold" data-id="' + esc(sub.id) + '" style="display:flex;align-items:center;gap:8px;background:none;border:0;padding:0;color:var(--txt);cursor:pointer;min-width:0">' +
+							'<span style="display:inline-flex;transform:' + (folded ? 'rotate(-90deg)' : 'none') + ';color:var(--muted)">' + ICONS.chev + '</span>' +
+							'<span style="font-weight:600;font-size:13.5px">' + esc(sub.name) + '</span>' +
+							(sub.totalBytes > 0 ? (
+								'<span class="keq-mono" style="font-size:12px;font-weight:400;color:var(--muted)">' + fmtGiB(sub.usedBytes) + ' / ' + fmtGiB(sub.totalBytes) + ' ГиБ</span>' +
+								'<span class="keq-hide-sm" style="width:60px;height:5px;border-radius:2px;overflow:hidden;background:var(--border-strong);display:inline-block">' +
+									'<span style="display:block;height:100%;width:' + pct + '%;background:var(--pri)"></span>' +
+								'</span>'
+							) : '') +
+						'</button>' +
+						'<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
+							((sub.url || (sub.servers && sub.servers.length > 1)) ? (
+								'<button type="button" data-act="toggle-auto" data-id="' + esc(sub.id) + '" class="keq-btn ' + (st.autoSubId === sub.id ? 'keq-btn-pri' : '') + '" style="height:26px;padding:0 9px;font-size:12px">Авто</button>'
+							) : '') +
+							'<button type="button" data-act="ping-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn' + (vm.pinging ? ' keq-pinging' : '') + '" title="Проверить пинг">' + ICONS.bolt + '</button>' +
+							(sub.url ? (
+								'<button type="button" data-act="refresh-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="Обновить подписку">' + ICONS.refresh + '</button>' +
+								'<button type="button" data-act="del-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="Удалить подписку">' + ICONS.close + '</button>'
+							) : '') +
+						'</div>' +
+					'</div>' +
+					(!folded ? (
+						'<div class="keq-srv-grid">' +
+							(sub.servers || []).map(function(s) {
+								var sel = s.id === st.serverId;
+								return '<button type="button" data-act="pick-srv" data-id="' + esc(s.id) + '" class="keq-srv-card ' + (sel ? 'sel ' : '') + (s.dead ? 'dead' : '') + '">' +
+									flagHtml(s.flag) +
+									'<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+										'<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:' + (sel ? '600' : '400') + '">' + esc(s.name) + '</span>' +
+										'<span style="display:flex;align-items:center;gap:7px;flex-shrink:0">' +
+											'<span class="keq-tag" style="color:var(--muted)">' + esc(s.proto) + '</span>' +
+											'<span class="keq-mono" style="font-size:12px;width:46px;text-align:right;color:' + pingColor(s.ping) + '">' + (s.ping != null ? s.ping + ' мс' : 'N/A') + '</span>' +
+											(!sub.url ? '<span data-act="del-srv" data-id="' + esc(s.id) + '" title="Удалить" style="color:var(--muted);padding:0 2px">✕</span>' : '') +
+										'</span>' +
+									'</span>' +
+								'</button>';
+							}).join('') +
+						'</div>'
+					) : '') +
+				'</section>';
+			}).join('');
+
+			return statusHtml + subsHtml;
+		}
+
+		function renderRouting() {
+			var st = vm.data.state;
+			var OUT = {
+				proxy: ['Прокси', 'var(--pri)'],
+				direct: ['Напрямую', 'var(--green)'],
+				block: ['Блок', 'var(--red)']
+			};
+			var PRESET_NAMES = {
+				ads: 'Реклама и трекеры',
+				ru: 'Российские сайты',
+				refilter: 'Заблокировано в РФ (Re-filter)'
+			};
+
+			var routes = (st.routes && st.routes.length) ? st.routes : [];
+			var blockRoutes = routes.filter(function(r) { return r.out === 'block'; });
+			var mainRoutes = routes.filter(function(r) { return r.out !== 'block'; });
+
+			function renderRouteRow(r, idx, total, section) {
+				var isPreset = r.kind === 'preset';
+				var title = isPreset ? (PRESET_NAMES[r.presetId] || r.name || r.presetId) : r.target;
+				var info = OUT[r.out] || OUT.proxy;
+				var canMove = total > 1;
+				return '<div class="keq-row keq-rrow ' + (r.on ? '' : 'off') + '" ' +
+					(canMove ? 'draggable="true" ' : '') +
+					'data-route-id="' + esc(r.id) + '" data-route-sec="' + section + '">' +
+					'<div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">' +
+						(canMove ? '<span class="keq-grip" title="Перетащить для смены приоритета">' + ICONS.grip + '</span>' : '') +
+						'<span class="keq-rtitle ' + (isPreset ? '' : 'keq-mono') + '" style="font-size:' + (isPreset ? '13.5px' : '13px') + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(title) + '</span>' +
+					'</div>' +
+					'<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">' +
+						(canMove ? (
+							'<span style="display:inline-flex;align-items:center;gap:1px;margin-right:2px">' +
+								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="up" ' + (idx === 0 ? 'disabled' : '') + ' class="keq-step-btn" title="Выше по приоритету">' + ICONS.up + '</button>' +
+								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="down" ' + (idx === total - 1 ? 'disabled' : '') + ' class="keq-step-btn" title="Ниже по приоритету">' + ICONS.down + '</button>' +
+							'</span>'
+						) : '') +
+						(isPreset ? (
+							'<span style="font-size:12px;margin-right:2px;color:' + (r.on ? info[1] : 'var(--muted)') + '">' + info[0] + '</span>'
+						) : (
+							'<button type="button" data-act="cycle-rule" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? info[1] : 'var(--muted)') + '" title="Сменить направление">' + info[0] + '</button>'
+						)) +
+						'<button type="button" data-act="toggle-route" data-id="' + esc(r.id) + '" data-on="' + (!r.on) + '" class="keq-switch ' + (r.on ? 'on' : '') + '"></button>' +
+						(!isPreset ? '<button type="button" data-act="del-rule" data-id="' + esc(r.id) + '" class="keq-ibtn" style="width:24px;height:24px" title="Удалить">' + ICONS.close + '</button>' : '') +
+					'</div>' +
+				'</div>';
+			}
+
+			return (blockRoutes.length ? (
+				'<section class="keq-box">' +
+					'<div class="keq-head"><span>Блокировка</span></div>' +
+					'<div class="keq-rows" data-drop-sec="block">' +
+						blockRoutes.map(function(r, i) {
+							return renderRouteRow(r, i, blockRoutes.length, 'block');
+						}).join('') +
+					'</div>' +
+				'</section>'
+			) : '') +
+			'<section class="keq-box">' +
+				'<div class="keq-head">' +
+					'<span>Маршруты</span>' +
+					'<button type="button" data-act="update-lists" class="keq-ibtn" title="Обновить списки">' + ICONS.refresh + '</button>' +
+				'</div>' +
+				'<div class="keq-rows" data-drop-sec="main">' +
+					mainRoutes.map(function(r, i) {
+						return renderRouteRow(r, i, mainRoutes.length, 'main');
+					}).join('') +
+					'<div class="keq-row">' +
+						'<span style="font-weight:500">Всё остальное</span>' +
+						'<div class="keq-seg">' +
+							['proxy', 'direct', 'block'].map(function(k) {
+								return '<button type="button" data-act="final-out" data-val="' + k + '" class="' + (st.finalOut === k ? 'on' : '') + '">' + OUT[k][0] + '</button>';
+							}).join('') +
+						'</div>' +
+					'</div>' +
+					'<div class="keq-row" style="justify-content:flex-start;background:var(--panel-head)">' +
+						'<input id="keq-rule-in" type="text" value="' + esc(vm.ruleQuery) + '" placeholder="youtube.com, geosite:…, 1.2.3.0/24" class="keq-input" style="flex:1;min-width:170px" />' +
+						'<div class="keq-seg">' +
+							['proxy', 'direct', 'block'].map(function(k) {
+								return '<button type="button" data-act="rule-out" data-val="' + k + '" class="' + (vm.ruleOut === k ? 'on' : '') + '">' + OUT[k][0] + '</button>';
+							}).join('') +
+						'</div>' +
+						'<button type="button" data-act="add-rule" class="keq-btn keq-btn-pri" style="padding:0 10px" title="Добавить маршрут">' + ICONS.plus + '</button>' +
+						'<div id="keq-rule-hint" style="width:100%;font-size:12px;color:var(--muted);' + (vm.ruleHint ? '' : 'display:none') + '">' +
+							(vm.ruleHint ? 'Уже покрыто маршрутом <span class="keq-mono">' + esc(vm.ruleHint.rule) + '</span> → <strong style="color:' + (OUT[vm.ruleHint.verdict] || OUT.direct)[1] + '">' + (OUT[vm.ruleHint.verdict] || OUT.direct)[0] + '</strong>' : '') +
+						'</div>' +
+					'</div>' +
+				'</div>' +
+			'</section>';
+		}
+
+		function renderDevices() {
+			var devs = vm.data.devices || [];
+			var exc = devs.filter(function(d) { return d.mode !== 'rules'; });
+			var reg = devs.filter(function(d) { return d.mode === 'rules'; });
+
+			function row(d) {
+				return '<div class="keq-row">' +
+					'<div style="display:flex;align-items:center;gap:9px;min-width:0">' +
+						'<span style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:' + (d.online ? 'var(--green)' : 'var(--muted)') + '"></span>' +
+						'<span style="color:var(--muted)">' + (ICONS[d.icon] || ICONS.phone) + '</span>' +
+						'<span style="font-weight:500">' + esc(d.name) + '</span>' +
+						'<span class="keq-mono" style="font-size:12px;color:var(--muted)">' + esc(d.ip) + '</span>' +
+					'</div>' +
+					'<div class="keq-seg">' +
+						[['rules', 'По правилам'], ['proxy', 'Прокси'], ['direct', 'Мимо']].map(function(m) {
+							return '<button type="button" data-act="dev-mode" data-id="' + esc(d.id) + '" data-mode="' + m[0] + '" class="' + (d.mode === m[0] ? 'on' : '') + '">' + m[1] + '</button>';
+						}).join('') +
+					'</div>' +
+				'</div>';
+			}
+
+			return (exc.length ? '<section class="keq-box"><div class="keq-head"><span>Исключения</span></div><div class="keq-rows">' + exc.map(row).join('') + '</div></section>' : '') +
+				'<section class="keq-box"><div class="keq-head"><span>' + (exc.length ? 'По общим правилам' : 'Устройства локальной сети') + '</span></div>' +
+				'<div class="keq-rows">' + (reg.length ? reg.map(row).join('') : '<div class="keq-row" style="color:var(--muted)">Активных арендованных адресов пока нет</div>') + '</div></section>';
+		}
+
+		function filteredConnRows() {
+			var q = vm.connFilter.trim().toLowerCase();
+			return (vm.conns || []).filter(function(c) {
+				return !q || c.target.toLowerCase().indexOf(q) >= 0 || c.dev.toLowerCase().indexOf(q) >= 0 || c.rule.toLowerCase().indexOf(q) >= 0;
+			});
+		}
+
+		function connCardInner(c, vi) {
+			return '<div style="display:flex;align-items:center;gap:6px">' +
+					'<span class="keq-mono" style="font-size:13px;font-weight:500;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(c.target) + '</span>' +
+					(c.cnt > 1 ? '<span class="keq-tag" style="color:var(--pri)">×' + c.cnt + '</span>' : '') +
+					'<span class="keq-tag" style="color:var(--muted)">' + esc(c.net) + '</span>' +
+					'<span class="keq-tag" style="color:' + vi[1] + '">' + vi[0] + '</span>' +
+				'</div>' +
+				'<div style="display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:12px;color:var(--muted)">' +
+					'<span>' + esc(c.dev) + '</span>' +
+					'<span>· ' + esc(c.rule) + '</span>' +
+					'<span class="keq-mono">· ↓ ' + fmtBytes(c.dl, false) + '  ↑ ' + fmtBytes(c.ul, false) + '</span>' +
+					'<span class="keq-mono">· ' + esc(c.time) + '</span>' +
+				'</div>';
+		}
+
+		function renderConnsCards() {
+			var V = {
+				proxy: ['ПРОКСИ', 'var(--pri)'],
+				direct: ['НАПРЯМУЮ', 'var(--green)'],
+				block: ['БЛОК', 'var(--red)']
+			};
+			var rows = filteredConnRows();
+			if (!rows.length) {
+				return '<div data-empty="1" style="padding:24px;text-align:center;font-size:12.5px;color:var(--muted)">Нет активных соединений</div>';
+			}
+			return rows.map(function(c) {
+				var vi = V[c.v] || V.direct;
+				return '<button type="button" data-act="conn-detail" data-id="' + esc(c.id) + '" class="keq-conn" style="--edge:' + vi[1] + ';margin-bottom:6px">' +
+					connCardInner(c, vi) +
+				'</button>';
+			}).join('');
+		}
+
+		function patchConnsList(listEl) {
+			if (!listEl) return;
+			var V = {
+				proxy: ['ПРОКСИ', 'var(--pri)'],
+				direct: ['НАПРЯМУЮ', 'var(--green)'],
+				block: ['БЛОК', 'var(--red)']
+			};
+			var rows = filteredConnRows();
+			if (!rows.length) {
+				if (!listEl.querySelector('[data-empty="1"]')) {
+					listEl.innerHTML = renderConnsCards();
+				}
+				return;
+			}
+			var emptyEl = listEl.querySelector('[data-empty="1"]');
+			if (emptyEl) emptyEl.remove();
+
+			var existing = {};
+			Array.prototype.forEach.call(listEl.querySelectorAll('.keq-conn[data-id]'), function(el) {
+				existing[el.getAttribute('data-id')] = el;
+			});
+
+			var cursor = listEl.firstElementChild;
+			rows.forEach(function(c) {
+				var vi = V[c.v] || V.direct;
+				var inner = connCardInner(c, vi);
+				var el = existing[c.id];
+				if (el) {
+					delete existing[c.id];
+					el.style.setProperty('--edge', vi[1]);
+					if (el.innerHTML !== inner) el.innerHTML = inner;
+				} else {
+					el = document.createElement('button');
+					el.type = 'button';
+					el.setAttribute('data-act', 'conn-detail');
+					el.setAttribute('data-id', c.id);
+					el.className = 'keq-conn';
+					el.style.cssText = '--edge:' + vi[1] + ';margin-bottom:6px';
+					el.innerHTML = inner;
+				}
+				if (el !== cursor) {
+					listEl.insertBefore(el, cursor);
+				} else {
+					cursor = cursor.nextElementSibling;
+				}
+			});
+			Object.keys(existing).forEach(function(k) {
+				existing[k].remove();
+			});
+		}
+
+		function renderConns() {
+			return '<input id="keq-conn-in" type="text" value="' + esc(vm.connFilter) + '" placeholder="Фильтр по домену, устройству, правилу" class="keq-input" style="width:100%" />' +
+				'<div id="keq-conns-list">' + renderConnsCards() + '</div>';
+		}
+
+		function renderSettings() {
+			var st = vm.data.state;
+			var directLabel = st.dnsDirect === 'dhcp' ? 'От провайдера' : st.dnsDirect;
+			return '<section class="keq-box">' +
+				'<div class="keq-head"><span>DNS</span></div>' +
+				'<div class="keq-rows">' +
+					'<div class="keq-row">' +
+						'<span>DNS прокси</span>' +
+						'<input id="keq-dns-proxy" type="text" value="' + esc(st.dnsProxy) + '" class="keq-input" style="width:240px" />' +
+					'</div>' +
+					'<div class="keq-row">' +
+						'<span>Прямой DNS</span>' +
+						'<button type="button" data-act="open-dns" class="keq-btn">' + esc(directLabel) + ' ▾</button>' +
+					'</div>' +
+					'<div class="keq-row">' +
+						'<span>Перехватывать DNS локальной сети</span>' +
+						'<button type="button" data-act="set-bool" data-key="hijackDns" data-val="' + (!st.hijackDns) + '" class="keq-switch ' + (st.hijackDns ? 'on' : '') + '"></button>' +
+					'</div>' +
+				'</div>' +
+			'</section>' +
+			'<section class="keq-box">' +
+				'<div class="keq-head"><span>Туннель</span></div>' +
+				'<div class="keq-rows">' +
+					'<div class="keq-row">' +
+						'<span>Блокировать трафик при обрыве (Kill switch)</span>' +
+						'<button type="button" data-act="set-bool" data-key="killswitch" data-val="' + (!st.killswitch) + '" class="keq-switch ' + (st.killswitch ? 'on' : '') + '"></button>' +
+					'</div>' +
+					'<div class="keq-row">' +
+						'<span>Маршрутизировать IPv6</span>' +
+						'<button type="button" data-act="set-bool" data-key="ipv6" data-val="' + (!st.ipv6) + '" class="keq-switch ' + (st.ipv6 ? 'on' : '') + '"></button>' +
+					'</div>' +
+				'</div>' +
+			'</section>' +
+			'<section class="keq-box">' +
+				'<div class="keq-head">' +
+					'<span>Системный журнал</span>' +
+					'<span class="keq-mono" style="font-weight:400;font-size:12px">xray-lite ' + esc(vm.data.coreVersion || '') + '</span>' +
+				'</div>' +
+				'<div style="padding:12px;display:flex;flex-direction:column;gap:10px">' +
+					'<pre id="keq-log-pre" class="keq-mono" style="margin:0;padding:10px;border-radius:4px;background:var(--ctrl);border:1px solid var(--border);color:var(--muted);font-size:12px;overflow-x:auto;max-height:260px">' + esc(vm.logsText) + '</pre>' +
+					'<div style="display:flex;justify-content:flex-end;gap:8px">' +
+						'<button type="button" data-act="refresh-logs" class="keq-btn">' + ICONS.refresh + '<span>Обновить</span></button>' +
+						'<button type="button" data-act="copy-logs" class="keq-btn">Скопировать журнал</button>' +
+					'</div>' +
+				'</div>' +
+			'</section>';
+		}
+
+		function openModal(title, innerHtml) {
+			modalHost.innerHTML =
+				'<div class="keq-modal-bg" data-act="modal-bg">' +
+					'<div class="keq-box" style="width:100%;max-width:440px">' +
+						'<div class="keq-head" style="color:var(--txt);font-size:13.5px">' +
+							'<span>' + esc(title) + '</span>' +
+							'<button type="button" data-act="close-modal" class="keq-ibtn">' + ICONS.close + '</button>' +
+						'</div>' +
+						'<div style="padding:14px">' + innerHtml + '</div>' +
+					'</div>' +
+				'</div>';
+		}
+
+		function closeModal() {
+			modalHost.innerHTML = '';
+		}
+
+		function renderAll() {
+			var focused = document.activeElement;
+			var focusState = null;
+			if (focused && focused.id && bodyEl.contains(focused) && focused.tagName === 'INPUT') {
+				focusState = {
+					id: focused.id,
+					val: focused.value,
+					s: focused.selectionStart,
+					e: focused.selectionEnd
+				};
+			}
+
+			renderTabs();
+			if (vm.tab === 'servers') bodyEl.innerHTML = renderServers();
+			else if (vm.tab === 'routing') bodyEl.innerHTML = renderRouting();
+			else if (vm.tab === 'devices') bodyEl.innerHTML = renderDevices();
+			else if (vm.tab === 'conns') bodyEl.innerHTML = renderConns();
+			else bodyEl.innerHTML = renderSettings();
+
+			if (focusState) {
+				var restored = bodyEl.querySelector('#' + focusState.id);
+				if (restored) {
+					restored.value = focusState.val;
+					try {
+						restored.focus();
+						if (focusState.s != null) restored.setSelectionRange(focusState.s, focusState.e);
+					} catch (_) {}
+				}
+			}
+
+			var ruleIn = bodyEl.querySelector('#keq-rule-in');
+			if (ruleIn) {
+				ruleIn.addEventListener('input', function() {
+					vm.ruleQuery = ruleIn.value;
+					clearTimeout(vm.checkTimer);
+					var q = vm.ruleQuery.trim();
+					if (!q) {
+						vm.ruleHint = null;
+						var h = bodyEl.querySelector('#keq-rule-hint');
+						if (h) h.style.display = 'none';
+						return;
+					}
+					vm.checkTimer = setTimeout(function() {
+						callCheckDomain(q).then(function(r) {
+							vm.ruleHint = (r && r.rule) ? r : null;
+							var h = bodyEl.querySelector('#keq-rule-hint');
+							if (h) {
+								if (vm.ruleHint) {
+									var HOUT = { proxy: ['Прокси', 'var(--pri)'], direct: ['Напрямую', 'var(--green)'], block: ['Блок', 'var(--red)'] };
+									var hi = HOUT[vm.ruleHint.verdict] || [vm.ruleHint.verdict, 'var(--txt)'];
+									h.style.display = '';
+									h.innerHTML = 'Уже покрыто маршрутом <span class="keq-mono">' + esc(vm.ruleHint.rule) + '</span> → <strong style="color:' + hi[1] + '">' + esc(hi[0]) + '</strong>';
+								} else {
+									h.style.display = 'none';
+								}
+							}
+						});
+					}, 180);
+				});
+				ruleIn.addEventListener('keydown', function(ev) {
+					if (ev.key === 'Enter' && vm.ruleQuery.trim()) {
+						var t = vm.ruleQuery.trim();
+						vm.ruleQuery = '';
+						vm.ruleHint = null;
+						runRpc(callAddRule(t, vm.ruleOut));
+					}
+				});
+			}
+
+			var connIn = bodyEl.querySelector('#keq-conn-in');
+			if (connIn) {
+				connIn.addEventListener('input', function() {
+					vm.connFilter = connIn.value;
+					patchConnsList(bodyEl.querySelector('#keq-conns-list'));
+				});
+			}
+
+			var dnsIn = bodyEl.querySelector('#keq-dns-proxy');
+			if (dnsIn) {
+				var commitDns = function() {
+					var v = dnsIn.value.trim() || 'https://1.1.1.1/dns-query';
+					dnsIn.value = v;
+					if (v !== vm.data.state.dnsProxy) {
+						var st = vm.data.state;
+						runRpc(callSetSettings(v, st.dnsDirect, st.hijackDns, st.killswitch, st.ipv6));
+					}
+				};
+				dnsIn.addEventListener('blur', commitDns);
+				dnsIn.addEventListener('keydown', function(ev) {
+					if (ev.key === 'Enter') dnsIn.blur();
+				});
+			}
+		}
+
+		root.addEventListener('click', function(ev) {
+			var tabBtn = ev.target.closest('[data-tab]');
+			if (tabBtn) {
+				vm.tab = tabBtn.getAttribute('data-tab');
+				renderAll();
+				if (vm.tab === 'conns') {
+					callConnections().then(function(r) {
+						if (r && r.connections) {
+							vm.conns = r.connections;
+							patchConnsList(bodyEl.querySelector('#keq-conns-list'));
+						}
+					});
+				} else if (vm.tab === 'settings') {
+					callLogs().then(function(r) {
+						if (r && r.logs) {
+							vm.logsText = r.logs;
+							var pre = bodyEl.querySelector('#keq-log-pre');
+							if (pre) pre.textContent = vm.logsText;
+						}
+					});
+				}
+				return;
+			}
+
+			var actEl = ev.target.closest('[data-act]');
+			if (!actEl) return;
+			var act = actEl.getAttribute('data-act');
+
+			if (act === 'modal-bg' && ev.target !== actEl) return;
+			if (act === 'close-modal' || act === 'modal-bg') {
+				closeModal();
+				return;
+			}
+			if (act === 'open-add') {
+				openModal('Добавить',
+					'<div style="display:flex;flex-direction:column;gap:10px">' +
+						'<div style="font-size:12px;color:var(--muted)">По одной ссылке на строку, подписка либо конфиг целиком</div>' +
+						'<textarea id="keq-add-area" rows="4" class="keq-input" style="width:100%;height:auto;padding:8px 10px" placeholder="https://…"></textarea>' +
+						'<div style="display:flex;justify-content:flex-end;gap:8px">' +
+							'<button type="button" data-act="close-modal" class="keq-btn">Отмена</button>' +
+							'<button type="button" data-act="submit-add" class="keq-btn keq-btn-pri">Добавить</button>' +
+						'</div>' +
+					'</div>'
+				);
+				return;
+			}
+			if (act === 'submit-add') {
+				var area = modalHost.querySelector('#keq-add-area');
+				var txt = area ? area.value.trim() : '';
+				if (!txt) return;
+				closeModal();
+				runRpc(callAddInput(txt));
+				return;
+			}
+			if (act === 'toggle-vpn') {
+				runRpc(callToggleVpn(!vm.data.state.vpnOn));
+				return;
+			}
+			if (act === 'fold') {
+				var fid = actEl.getAttribute('data-id');
+				vm.folded[fid] = !vm.folded[fid];
+				renderAll();
+				return;
+			}
+			if (act === 'toggle-auto') {
+				var asub = actEl.getAttribute('data-id');
+				runRpc(callSetAuto(asub, vm.data.state.autoSubId !== asub));
+				return;
+			}
+			if (act === 'ping-sub') {
+				runRpc(callPingServers(actEl.getAttribute('data-id'), true));
+				return;
+			}
+			if (act === 'refresh-sub') {
+				runRpc(callRefreshSub(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'del-sub') {
+				runRpc(callDelSub(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'del-srv') {
+				ev.stopPropagation();
+				runRpc(callDelServer(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'pick-srv') {
+				runRpc(callPickServer(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'final-out') {
+				runRpc(callSetRouting(actEl.getAttribute('data-val'), '', false));
+				return;
+			}
+			if (act === 'toggle-route' || act === 'toggle-preset') {
+				actEl.classList.toggle('on');
+				runRpc(callToggleRoute(actEl.getAttribute('data-id'), actEl.getAttribute('data-on') === 'true'));
+				return;
+			}
+			if (act === 'move-route') {
+				runRpc(callMoveRoute(actEl.getAttribute('data-id'), actEl.getAttribute('data-dir'), ''));
+				return;
+			}
+			if (act === 'update-lists') {
+				runRpc(callUpdateLists());
+				return;
+			}
+			if (act === 'rule-out') {
+				vm.ruleOut = actEl.getAttribute('data-val');
+				renderAll();
+				return;
+			}
+			if (act === 'add-rule') {
+				var rq = vm.ruleQuery.trim();
+				if (!rq) return;
+				vm.ruleQuery = '';
+				vm.ruleHint = null;
+				runRpc(callAddRule(rq, vm.ruleOut));
+				return;
+			}
+			if (act === 'cycle-rule') {
+				runRpc(callCycleRule(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'del-rule') {
+				runRpc(callDelRule(actEl.getAttribute('data-id')));
+				return;
+			}
+			if (act === 'dev-mode') {
+				runRpc(callSetDevice(actEl.getAttribute('data-id'), actEl.getAttribute('data-mode')));
+				return;
+			}
+			if (act === 'conn-detail') {
+				callConnDetail(actEl.getAttribute('data-id')).then(function(c) {
+					if (!c || !c.target) return;
+					var srv = curServer();
+					var exitName = c.v === 'proxy' ? (srv ? srv.name : 'Прокси') : (c.v === 'direct' ? 'Напрямую' : 'Заблокировано');
+					openModal(c.target,
+						'<div class="keq-box keq-rows" style="font-size:13px">' +
+							'<div class="keq-row"><span style="color:var(--muted)">Устройство</span><span style="font-weight:500">' + esc(c.dev) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">Выход</span><span style="font-weight:500">' + esc(exitName) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">Маршрут</span><span class="keq-mono">' + esc(c.rule) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">IP назначения</span><span class="keq-mono">' + esc(c.ip || '—') + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">Списки</span><span class="keq-mono" style="font-size:12px">' + esc(c.lists || 'нет в базе') + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">Трафик</span><span class="keq-mono">↓ ' + fmtBytes(c.dl, false) + '  ↑ ' + fmtBytes(c.ul, false) + (c.cnt > 1 ? ' (×' + c.cnt + ')' : '') + '</span></div>' +
+						'</div>'
+					);
+				});
+				return;
+			}
+			if (act === 'open-dns') {
+				var opts = [
+					['dhcp', 'От провайдера'],
+					['77.88.8.8', '77.88.8.8 (Яндекс)'],
+					['1.1.1.1', '1.1.1.1 (Cloudflare)'],
+					['9.9.9.9', '9.9.9.9 (Quad9)']
+				];
+				openModal('Прямой DNS',
+					'<div class="keq-box keq-rows">' +
+						opts.map(function(o) {
+							var sel = vm.data.state.dnsDirect === o[0];
+							return '<button type="button" data-act="pick-dns" data-val="' + esc(o[0]) + '" class="keq-row" style="width:100%;border:0;text-align:left;cursor:pointer;background:' + (sel ? 'var(--sel-bg)' : 'transparent') + ';color:var(--txt);font-weight:' + (sel ? '600' : '400') + '">' +
+								'<span>' + esc(o[1]) + '</span>' +
+								(sel ? '<span style="color:var(--pri)">' + ICONS.check + '</span>' : '') +
+							'</button>';
+						}).join('') +
+					'</div>'
+				);
+				return;
+			}
+			if (act === 'pick-dns') {
+				var dv = actEl.getAttribute('data-val');
+				closeModal();
+				var st1 = vm.data.state;
+				runRpc(callSetSettings(st1.dnsProxy, dv, st1.hijackDns, st1.killswitch, st1.ipv6));
+				return;
+			}
+			if (act === 'set-bool') {
+				actEl.classList.toggle('on');
+				var k = actEl.getAttribute('data-key');
+				var b = actEl.getAttribute('data-val') === 'true';
+				var st2 = vm.data.state;
+				runRpc(callSetSettings(
+					st2.dnsProxy,
+					st2.dnsDirect,
+					k === 'hijackDns' ? b : st2.hijackDns,
+					k === 'killswitch' ? b : st2.killswitch,
+					k === 'ipv6' ? b : st2.ipv6
+				));
+				return;
+			}
+			if (act === 'refresh-logs') {
+				callLogs().then(function(r) {
+					if (r && r.logs) {
+						vm.logsText = r.logs;
+						var pre = bodyEl.querySelector('#keq-log-pre');
+						if (pre) pre.textContent = vm.logsText;
+					}
+				});
+				return;
+			}
+			if (act === 'copy-logs') {
+				copyTextFallback(vm.logsText || '').then(function() {
+					actEl.textContent = 'Скопировано';
+					setTimeout(function() { actEl.textContent = 'Скопировать журнал'; }, 1400);
+				});
+			}
+		});
+
+		var dragState = { id: '', sec: '' };
+
+		function clearDropHints() {
+			root.querySelectorAll('.keq-rrow.drop-above, .keq-rrow.drop-below, .keq-rrow.dragging').forEach(function(el) {
+				el.classList.remove('drop-above', 'drop-below', 'dragging');
+			});
+		}
+
+		root.addEventListener('dragstart', function(ev) {
+			var row = ev.target.closest('.keq-rrow[draggable="true"]');
+			if (!row) return;
+			if (ev.target.closest('button')) {
+				ev.preventDefault();
+				return;
+			}
+			dragState.id = row.getAttribute('data-route-id') || '';
+			dragState.sec = row.getAttribute('data-route-sec') || '';
+			row.classList.add('dragging');
+			if (ev.dataTransfer) {
+				ev.dataTransfer.effectAllowed = 'move';
+				try { ev.dataTransfer.setData('text/plain', dragState.id); } catch (_) {}
+			}
+		});
+
+		root.addEventListener('dragover', function(ev) {
+			if (!dragState.id) return;
+			var row = ev.target.closest('.keq-rrow[data-route-sec="' + dragState.sec + '"]');
+			if (!row) return;
+			ev.preventDefault();
+			var rid = row.getAttribute('data-route-id');
+			root.querySelectorAll('.keq-rrow.drop-above, .keq-rrow.drop-below').forEach(function(el) {
+				el.classList.remove('drop-above', 'drop-below');
+			});
+			if (rid === dragState.id) return;
+			var rect = row.getBoundingClientRect();
+			if (ev.clientY < rect.top + rect.height / 2) {
+				row.classList.add('drop-above');
+			} else {
+				row.classList.add('drop-below');
+			}
+		});
+
+		root.addEventListener('drop', function(ev) {
+			if (!dragState.id) return;
+			var row = ev.target.closest('.keq-rrow[data-route-sec="' + dragState.sec + '"]');
+			var srcId = dragState.id;
+			var sec = dragState.sec;
+			dragState.id = '';
+			dragState.sec = '';
+			if (!row) {
+				clearDropHints();
+				return;
+			}
+			ev.preventDefault();
+			var targetId = row.getAttribute('data-route-id');
+			var rect = row.getBoundingClientRect();
+			var below = ev.clientY >= rect.top + rect.height / 2;
+			clearDropHints();
+			if (!targetId || targetId === srcId) return;
+
+			var beforeId = targetId;
+			if (below) {
+				var rows = Array.prototype.slice.call(root.querySelectorAll('.keq-rrow[data-route-sec="' + sec + '"]'));
+				var idx = rows.indexOf(row);
+				beforeId = (idx >= 0 && idx + 1 < rows.length) ? rows[idx + 1].getAttribute('data-route-id') : '__end__';
+			}
+			if (beforeId === srcId) return;
+			runRpc(callMoveRoute(srcId, '', beforeId));
+		});
+
+		root.addEventListener('dragend', function() {
+			dragState.id = '';
+			dragState.sec = '';
+			clearDropHints();
+		});
+
+		renderAll();
+
+		poll.add(function() {
+			if (vm.busy) return Promise.resolve();
+			if (vm.tab === 'conns') {
+				return callConnections().then(function(r) {
+					if (r && r.connections) {
+						vm.conns = r.connections;
+						if (r.live) vm.data.live = r.live;
+						patchConnsList(bodyEl.querySelector('#keq-conns-list'));
+					}
+				});
+			}
+			if (vm.tab === 'servers') {
+				var isIdle = !vm.data.state.vpnOn && !(vm.data.live && vm.data.live.running) && !vm.pinging;
+				if (isIdle) {
+					vm.idleTick = (vm.idleTick + 1) % 3;
+					if (vm.idleTick !== 0) return Promise.resolve();
+				} else {
+					vm.idleTick = 0;
+				}
+				return callPollStatus().then(function(r) {
+					if (!r || !r.live) return;
+					var wasRunning = !!(vm.data.live && vm.data.live.running);
+					var wasPinging = vm.pinging;
+					vm.data.live = r.live;
+					vm.pinging = !!r.pinging;
+					var srvChanged = r.serverId && r.serverId !== vm.data.state.serverId;
+					var autoChanged = (r.autoSubId || '') !== (vm.data.state.autoSubId || '');
+					var pingUpdated = r.pingRev != null && r.pingRev !== vm.pingRev;
+					if (srvChanged || autoChanged || pingUpdated) {
+						return callGetOverview().then(function(full) {
+							if (full && full.state) {
+								vm.data = full;
+								vm.pinging = !!full.pinging;
+								if (full.pingRev != null) vm.pingRev = full.pingRev;
+								renderAll();
+							}
+						});
+					}
+					if (wasRunning !== !!r.live.running || vm.data.state.vpnOn !== r.vpnOn || wasPinging !== vm.pinging) {
+						vm.data.state.vpnOn = r.vpnOn;
+						renderAll();
+						return;
+					}
+					var upEl = bodyEl.querySelector('#keq-uptime');
+					if (upEl) upEl.textContent = fmtUptime(r.live.uptime);
+					var ratesEl = bodyEl.querySelector('#keq-rates');
+					if (ratesEl) {
+						ratesEl.innerHTML =
+							'<span>RX <strong style="color:var(--txt)">' + fmtBytes(r.live.rxBps, true) + '</strong></span>' +
+							'<span>TX <strong style="color:var(--txt)">' + fmtBytes(r.live.txBps, true) + '</strong></span>' +
+							'<span class="keq-hide-sm">Σ ' + fmtBytes((r.live.rxTotal || 0) + (r.live.txTotal || 0), false) + '</span>';
+					}
+				});
+			}
+			return Promise.resolve();
+		}, 2);
+
+		var wrap = E('div');
+		wrap.appendChild(styleEl);
+		wrap.appendChild(root);
+		return wrap;
+	}
+});

@@ -1,0 +1,90 @@
+#!/bin/sh
+# OpenWrt rpcd plugin for luci.keqwrt. Serves hot RAM snapshots on poll and mounts xray.sqfs on demand.
+
+RUN_DIR=/var/run/keqwrt
+MNT_DIR=/var/run/keqwrt/core
+XRAY_BIN=/var/run/keqwrt/core/xray
+STATE_FILE=/etc/keqwrt/state.json
+
+daemon_alive() {
+	[ -f "$RUN_DIR/daemon.pid" ] || return 1
+	read -r DPID < "$RUN_DIR/daemon.pid" 2>/dev/null || return 1
+	[ -n "$DPID" ] && [ -d "/proc/$DPID" ]
+}
+
+ensure_bin() {
+	[ -x "$XRAY_BIN" ] && return 0
+	FOUND_IMG=""
+	for img in /usr/share/keqwrt/xray.sqfs /tmp/keqwrt/xray.sqfs; do
+		if [ -f "$img" ]; then
+			FOUND_IMG="$img"
+			modprobe loop 2>/dev/null || true
+			mkdir -p "$MNT_DIR"
+			mount -t squashfs -o loop,ro "$img" "$MNT_DIR" 2>/dev/null && [ -x "$XRAY_BIN" ] && return 0
+		fi
+	done
+	[ -n "$FOUND_IMG" ] && return 2
+	return 1
+}
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"get_overview": {},
+	"poll_status": {},
+	"toggle_vpn": { "on": true },
+	"pick_server": { "id": "str" },
+	"set_auto": { "subId": "str", "auto": true },
+	"add_input": { "text": "str" },
+	"refresh_sub": { "id": "str" },
+	"del_sub": { "id": "str" },
+	"del_server": { "id": "str" },
+	"ping_servers": { "subId": "str", "async": true },
+	"set_routing": { "finalOut": "str", "presetId": "str", "routeId": "str", "on": true },
+	"toggle_route": { "id": "str", "on": true },
+	"move_route": { "id": "str", "dir": "str", "beforeId": "str" },
+	"add_rule": { "target": "str", "out": "str" },
+	"cycle_rule": { "id": "str" },
+	"del_rule": { "id": "str" },
+	"check_domain": { "query": "str" },
+	"set_device": { "id": "str", "mode": "str" },
+	"connections": {},
+	"conn_detail": { "id": "str" },
+	"set_settings": { "dnsProxy": "str", "dnsDirect": "str", "hijackDns": true, "killswitch": true, "ipv6": true },
+	"logs": {},
+	"update_lists": {}
+}
+EOF
+		;;
+	call)
+		if [ "$2" = "poll_status" ] && daemon_alive && [ -f "$RUN_DIR/poll.json" ]; then
+			if [ ! -f "$STATE_FILE" ] || [ "$RUN_DIR/poll.json" -nt "$STATE_FILE" ]; then
+				cat >/dev/null
+				cat "$RUN_DIR/poll.json"
+				exit 0
+			fi
+		fi
+		if [ "$2" = "connections" ] && daemon_alive; then
+			mkdir -p "$RUN_DIR"
+			: > "$RUN_DIR/want_conns"
+			if [ -f "$RUN_DIR/conns.json" ]; then
+				cat >/dev/null
+				cat "$RUN_DIR/conns.json"
+				exit 0
+			fi
+		fi
+		ensure_bin
+		RC=$?
+		if [ "$RC" -eq 1 ]; then
+			cat >/dev/null
+			echo '{"ok":false,"error":"образ ядра xray.sqfs не найден (при малой памяти роутера после перезагрузки запустите install.sh снова)"}'
+			exit 0
+		elif [ "$RC" -ne 0 ]; then
+			cat >/dev/null
+			echo '{"ok":false,"error":"не удалось смонтировать xray.sqfs (проверьте пакет kmod-loop)"}'
+			exit 0
+		fi
+		exec "$XRAY_BIN" ctl rpc "$2"
+		;;
+esac

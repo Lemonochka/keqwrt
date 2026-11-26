@@ -1,0 +1,193 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd service for keqwrt (loop-mounts xray.sqfs and applies nftables).
+
+START=95
+STOP=10
+USE_PROCD=1
+
+SQFS_FLASH=/usr/share/keqwrt/xray.sqfs
+SQFS_TMP=/tmp/keqwrt/xray.sqfs
+RUN_DIR=/var/run/keqwrt
+MNT_DIR=/var/run/keqwrt/core
+XRAY_BIN=/var/run/keqwrt/core/xray
+STATE_FILE=/etc/keqwrt/state.json
+LISTS_DIR=/etc/keqwrt/lists
+CONF_PB=/var/run/keqwrt/config.pb
+SOCK_PATH=/var/run/keqwrt/ctl.sock
+FW_SCRIPT=/usr/libexec/keqwrt/firewall.sh
+
+find_sqfs() {
+	if [ -f "$SQFS_FLASH" ]; then
+		echo "$SQFS_FLASH"
+	elif [ -f "$SQFS_TMP" ]; then
+		echo "$SQFS_TMP"
+	else
+		echo ""
+	fi
+}
+
+mount_core() {
+	grep -q "/run/keqwrt/core squashfs " /proc/mounts 2>/dev/null && [ -x "$XRAY_BIN" ] && return 0
+	IMG=$(find_sqfs)
+	[ -n "$IMG" ] || { logger -t keqwrt "xray.sqfs not found"; return 1; }
+	modprobe loop 2>/dev/null || true
+	mkdir -p "$MNT_DIR"
+	mount -t squashfs -o loop,ro "$IMG" "$MNT_DIR"
+}
+
+ensure_clock() {
+	# Routers lack RTC; Reality and Hysteria2 fail if clock is stuck before 2025.
+	NOW=$(date +%s 2>/dev/null || echo 0)
+	[ "$NOW" -ge 1735689600 ] && return 0
+	if command -v ntpd >/dev/null 2>&1; then
+		ntpd -q -n -p time.cloudflare.com -p pool.ntp.org >/dev/null 2>&1 &
+		NTP_PID=$!
+		sleep 2
+		kill "$NTP_PID" 2>/dev/null || true
+	fi
+	NOW=$(date +%s 2>/dev/null || echo 0)
+	[ "$NOW" -ge 1735689600 ] && return 0
+	# Fallback if ISP blocks UDP/123: read HTTP Date header.
+	HDR=$(uclient-fetch -q -O /dev/null -S "http://1.1.1.1" 2>&1 | sed -n 's/^[[:space:]]*[Dd]ate:[[:space:]]*//p' | head -n 1)
+	[ -z "$HDR" ] && command -v wget >/dev/null 2>&1 && HDR=$(wget -q -S -O /dev/null "http://ya.ru" 2>&1 | sed -n 's/^[[:space:]]*[Dd]ate:[[:space:]]*//p' | head -n 1)
+	if [ -n "$HDR" ]; then
+		date -u -s "$HDR" >/dev/null 2>&1 || true
+	fi
+}
+
+calc_mem_mb() {
+	TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+	[ -z "$TOTAL_KB" ] && { echo 0; return; }
+	if [ "$TOTAL_KB" -le 98304 ]; then
+		echo 8
+	elif [ "$TOTAL_KB" -le 163840 ]; then
+		echo 12
+	elif [ "$TOTAL_KB" -le 307200 ]; then
+		echo 24
+	else
+		echo 0
+	fi
+}
+
+probe_tproxy() {
+	if [ -f "$RUN_DIR/tproxy_cap" ]; then
+		[ "$(cat "$RUN_DIR/tproxy_cap" 2>/dev/null)" = "1" ]
+		return $?
+	fi
+	command -v nft >/dev/null 2>&1 || { echo 0 > "$RUN_DIR/tproxy_cap"; return 1; }
+	modprobe nft_tproxy 2>/dev/null || true
+	modprobe nft_socket 2>/dev/null || true
+	nft delete table inet keqwrt_probe 2>/dev/null || true
+	if nft -f - >/dev/null 2>&1 <<'EOF'
+table inet keqwrt_probe {
+	chain d {
+		meta l4proto tcp socket transparent 1 meta mark set 0x1 accept
+	}
+	chain c {
+		meta l4proto tcp tproxy ip to 127.0.0.1:12345
+	}
+}
+EOF
+	then
+		nft delete table inet keqwrt_probe 2>/dev/null || true
+		echo 1 > "$RUN_DIR/tproxy_cap"
+		return 0
+	fi
+	nft delete table inet keqwrt_probe 2>/dev/null || true
+	echo 0 > "$RUN_DIR/tproxy_cap"
+	return 1
+}
+
+start_service() {
+	mkdir -p "$RUN_DIR" /etc/keqwrt "$LISTS_DIR"
+	mount_core || return 1
+
+	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
+	if [ "${VPN_ON:-0}" != "1" ]; then
+		rm -f "$RUN_DIR/start.seq" "$RUN_DIR/poll.json" "$RUN_DIR/conns.json" "$RUN_DIR/daemon.pid"
+		"$FW_SCRIPT" stop 2>/dev/null || true
+		return 0
+	fi
+
+	ensure_clock
+
+	REDIRECT_FLAG=""
+	TPROXY_MODE="tproxy"
+	if ! probe_tproxy; then
+		REDIRECT_FLAG="-redirect"
+		TPROXY_MODE="redirect"
+		logger -t keqwrt "nft_tproxy unavailable, using TCP redirect fallback"
+	fi
+	echo "$TPROXY_MODE" > "$RUN_DIR/mode"
+
+	if ! "$XRAY_BIN" ctl compile -state "$STATE_FILE" -lists "$LISTS_DIR" -out "$CONF_PB" -sock "$SOCK_PATH" $REDIRECT_FLAG; then
+		logger -t keqwrt "failed to compile config.pb"
+		return 1
+	fi
+
+	MEM_MB=$(calc_mem_mb)
+
+	rm -f "$SOCK_PATH" "$RUN_DIR/poll.json" "$RUN_DIR/conns.json" "$RUN_DIR/daemon.pid"
+	SEQ="$$_$(date +%s 2>/dev/null || echo 0)"
+	echo "$SEQ" > "$RUN_DIR/start.seq"
+
+	procd_open_instance
+	procd_set_param command "$XRAY_BIN" -c "$CONF_PB" -mem "$MEM_MB" -sock "$SOCK_PATH" -state "$STATE_FILE" -lists "$LISTS_DIR"
+	procd_set_param env XRAY_LOCATION_ASSET="$LISTS_DIR" SSL_CERT_DIR="/etc/ssl/certs"
+	procd_set_param respawn 3600 3 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# Apply nftables only after control socket confirms xray is up; fetch full micro-lists in-place on first run.
+	(
+		i=0
+		while [ "$i" -lt 40 ] && [ ! -S "$SOCK_PATH" ]; do
+			[ "$(cat "$RUN_DIR/start.seq" 2>/dev/null)" = "$SEQ" ] || exit 0
+			sleep 0.2 2>/dev/null || usleep 200000 2>/dev/null || {
+				sleep 1
+				i=$((i + 4))
+			}
+			i=$((i + 1))
+		done
+		[ "$(cat "$RUN_DIR/start.seq" 2>/dev/null)" = "$SEQ" ] || exit 0
+		if [ ! -S "$SOCK_PATH" ]; then
+			logger -t keqwrt "xray did not open control socket in time; firewall rules skipped"
+			exit 1
+		fi
+		"$FW_SCRIPT" apply
+		RF_FILE="$LISTS_DIR/refilter.dat"
+		[ -f "$RUN_DIR/lists/refilter.dat" ] && RF_FILE="$RUN_DIR/lists/refilter.dat"
+		RF_SZ=$(wc -c < "$RF_FILE" 2>/dev/null || echo 0)
+		if [ "$RF_SZ" -lt 4096 ]; then
+			echo '{}' | "$XRAY_BIN" ctl rpc update_lists >/dev/null 2>&1 || true
+		fi
+	) >/dev/null 2>&1 &
+}
+
+stop_service() {
+	rm -f "$RUN_DIR/start.seq" "$SOCK_PATH" "$RUN_DIR/poll.json" "$RUN_DIR/conns.json" "$RUN_DIR/daemon.pid"
+	"$FW_SCRIPT" stop 2>/dev/null || true
+}
+
+reload_service() {
+	mkdir -p "$RUN_DIR"
+	mount_core || return 1
+	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
+	if [ "${VPN_ON:-0}" != "1" ]; then
+		stop_service
+		return 0
+	fi
+	if [ -S "$SOCK_PATH" ] && [ -f "$RUN_DIR/daemon.pid" ]; then
+		read -r DPID < "$RUN_DIR/daemon.pid" 2>/dev/null || DPID=""
+		if [ -n "$DPID" ] && [ -d "/proc/$DPID" ]; then
+			KEQWRT_FROM_RELOAD=1 "$FW_SCRIPT" apply 2>/dev/null || true
+			return 0
+		fi
+	fi
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "firewall" "network"
+}

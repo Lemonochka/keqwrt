@@ -1,0 +1,13 @@
+{
+	"admin/services/keqwrt": {
+		"title": "keqwrt",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "keqwrt"
+		},
+		"depends": {
+			"acl": [ "luci-app-keqwrt" ]
+		}
+	}
+}
