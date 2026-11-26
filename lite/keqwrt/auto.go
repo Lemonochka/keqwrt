@@ -229,6 +229,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 			if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
 				w.recordSwitch(now)
 				w.syncRuntimeConfigFile()
+				go releaseIdleMemory()
 				return
 			}
 		}
@@ -268,6 +269,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 				if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
 					w.recordSwitch(now)
 					w.syncRuntimeConfigFile()
+					go releaseIdleMemory()
 				}
 			}
 			return
@@ -310,6 +312,7 @@ func (w *autoWatchdog) tryReturnHome(now time.Time) {
 		if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
 			w.recordSwitch(now)
 			w.syncRuntimeConfigFile()
+			go releaseIdleMemory()
 		}
 	}
 }
@@ -341,6 +344,7 @@ func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, switchTo
 			w.cachedMtime = info.ModTime()
 		}
 		w.rt.writePollSnapshot()
+		w.rt.writeOverviewSnapshot()
 		return st.ActiveServer()
 	}
 
@@ -363,6 +367,7 @@ func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, switchTo
 		w.cachedPingRev = pc.Rev
 	}
 	w.rt.writePollSnapshot()
+	w.rt.writeOverviewSnapshot()
 	return st.ActiveServer()
 }
 

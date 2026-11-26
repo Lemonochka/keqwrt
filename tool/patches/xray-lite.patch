@@ -768,6 +768,77 @@ index f489d38..91f4018 100644
  	return config, nil
  }
  
+diff --git a/proxy/dokodemo/dokodemo.go b/proxy/dokodemo/dokodemo.go
+index 39c790c..35af7be 100644
+--- a/proxy/dokodemo/dokodemo.go
++++ b/proxy/dokodemo/dokodemo.go
+@@ -230,6 +230,14 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 		if b.UDP != nil && b.UDP.Address.Family().IsIP() {
+ 			conn := w.conns[*b.UDP]
+ 			if conn == nil {
++				if len(w.conns) >= 64 {
++					for k, c := range w.conns {
++						if c != nil && c != w.conn {
++							c.Close()
++						}
++						delete(w.conns, k)
++					}
++				}
+ 				conn, err = FakeUDP(
+ 					&net.UDPAddr{
+ 						IP:   b.UDP.Address.IP(),
+@@ -264,8 +272,11 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ }
+ 
+ func (w *PacketWriter) Close() error {
++	if w.conn != nil {
++		w.conn.Close()
++	}
+ 	for _, conn := range w.conns {
+-		if conn != nil {
++		if conn != nil && conn != w.conn {
+ 			conn.Close()
+ 		}
+ 	}
+diff --git a/proxy/freedom/attempts_default.go b/proxy/freedom/attempts_default.go
+new file mode 100644
+index 0000000..3629ca8
+--- /dev/null
++++ b/proxy/freedom/attempts_default.go
+@@ -0,0 +1,5 @@
++//go:build !lite
++
++package freedom
++
++const directDialAttempts = 5
+diff --git a/proxy/freedom/attempts_lite.go b/proxy/freedom/attempts_lite.go
+new file mode 100644
+index 0000000..560d605
+--- /dev/null
++++ b/proxy/freedom/attempts_lite.go
+@@ -0,0 +1,6 @@
++//go:build lite
++
++package freedom
++
++// Kernel TCP already retransmits SYNs; 2 attempts avoids 5x socket/conntrack amplification on dead targets.
++const directDialAttempts = 2
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+index 5a19d05..f854254 100644
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -356,7 +356,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
+ 	var conn stat.Connection
+ 	var blockedDest *net.Destination
+ 	var blockedRule *Firewall
+-	err := retry.ExponentialBackoff(5, 100).On(func() error {
++	err := retry.ExponentialBackoff(directDialAttempts, 100).On(func() error {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
+ 		if destination.Address.Family().IsDomain() {
+ 			if defaultRule != nil || len(h.firewall) > 0 {
+ 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
 diff --git a/proxy/masque/client.go b/proxy/masque/client.go
 index 4987948..89c2d16 100644
 --- a/proxy/masque/client.go
@@ -1182,6 +1253,33 @@ index 0000000..250b593
 +}
 +
 +func DialPacket(string, string, http.Header, []*http.Cookie, []byte) error { return errDisabled }
+diff --git a/transport/internet/dial_timeout_default.go b/transport/internet/dial_timeout_default.go
+new file mode 100644
+index 0000000..3cf0a26
+--- /dev/null
++++ b/transport/internet/dial_timeout_default.go
+@@ -0,0 +1,7 @@
++//go:build !lite
++
++package internet
++
++import "time"
++
++const systemTCPDialTimeout = 16 * time.Second
+diff --git a/transport/internet/dial_timeout_lite.go b/transport/internet/dial_timeout_lite.go
+new file mode 100644
+index 0000000..de5c054
+--- /dev/null
++++ b/transport/internet/dial_timeout_lite.go
+@@ -0,0 +1,8 @@
++//go:build lite
++
++package internet
++
++import "time"
++
++// Shorter SYN timeout prevents dead-IP bursts from piling up thousands of conntrack entries on routers.
++const systemTCPDialTimeout = 6 * time.Second
 diff --git a/transport/internet/finalmask/noise/lua.go b/transport/internet/finalmask/noise/lua.go
 index 14d76f4..94ed83b 100644
 --- a/transport/internet/finalmask/noise/lua.go
@@ -1278,6 +1376,19 @@ index 0000000..b2fc08c
 +	DialerClient
 +	transportConfig *Config
 +}
+diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+index f881a20..a3bb0cb 100644
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -136,7 +136,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
+ 		}
+ 	}
+ 	dialer := &net.Dialer{
+-		Timeout:         time.Second * 16,
++		Timeout:         systemTCPDialTimeout,
+ 		LocalAddr:       resolveSrcAddr(dest.Network, src),
+ 		KeepAlive:       keepAlive,
+ 		KeepAliveConfig: keepAliveConfig,
 diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
 index 71bd6ce..35db6aa 100644
 --- a/transport/internet/tls/config.go

@@ -309,6 +309,7 @@ func UpdatePingsCache(sockPath string, pinging *bool, outcomes map[string]PingOu
 				_ = os.Rename(tmp, p)
 			}
 		}
+		_ = os.Remove(filepath.Join(filepath.Dir(p), "overview.json"))
 	}
 	return pc
 }

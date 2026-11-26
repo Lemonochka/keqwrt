@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -74,6 +75,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "warn: control socket:", err)
 		}
 	}
+	runtime.GC()
 	debug.FreeOSMemory()
 
 	sig := make(chan os.Signal, 1)

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -85,10 +86,27 @@ type DaemonRuntime struct {
 	lastState  *State
 	stateMtime time.Time
 	stateSize  int64
+	lastPings  *PingsCache
+	pingsMtime time.Time
+	pingsSize  int64
 
 	devMu      sync.Mutex
+	devState   *State
+	devList    []LANDevice
 	devMap     map[string]string
 	devFetched time.Time
+}
+
+var memReclaimRunning atomic.Bool
+
+// Two GC passes drop sync.Pool victim caches (32 KB / 128 KB buffers) before returning pages to Linux.
+func releaseIdleMemory() {
+	if !memReclaimRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer memReclaimRunning.Store(false)
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 func StartDaemonRuntime(inst *core.Instance, sockPath, statePath, listsDir string) (*DaemonRuntime, error) {
@@ -141,6 +159,7 @@ func StartDaemonRuntime(inst *core.Instance, sockPath, statePath, listsDir strin
 	}
 	wdCh := make(chan wdTick, 8)
 	rt.writePollSnapshot()
+	rt.writeOverviewSnapshot()
 	go func() { _ = srv.Serve(ln) }()
 	go rt.statsLoop(wdCh)
 	go rt.watchdogLoop(wdCh)
@@ -170,6 +189,7 @@ func (rt *DaemonRuntime) Close() {
 	_ = os.Remove(rt.sockPath)
 	_ = os.Remove(filepath.Join(runDir, "daemon.pid"))
 	_ = os.Remove(filepath.Join(runDir, "poll.json"))
+	_ = os.Remove(filepath.Join(runDir, "overview.json"))
 	_ = os.Remove(filepath.Join(runDir, "conns.json"))
 }
 
@@ -196,21 +216,49 @@ func (rt *DaemonRuntime) cachedState() *State {
 	return st
 }
 
-func (rt *DaemonRuntime) cachedDevNames(st *State) map[string]string {
+func (rt *DaemonRuntime) cachedPings() *PingsCache {
+	rt.stateMu.Lock()
+	defer rt.stateMu.Unlock()
+
+	p := pingsCachePath(rt.sockPath)
+	info, err := os.Stat(p)
+	if err != nil {
+		return &PingsCache{Nodes: map[string]NodePingSnap{}}
+	}
+	if rt.lastPings != nil && info.ModTime().Equal(rt.pingsMtime) && info.Size() == rt.pingsSize {
+		return rt.lastPings
+	}
+	pc := LoadPingsCache(rt.sockPath)
+	rt.lastPings = pc
+	rt.pingsMtime = info.ModTime()
+	rt.pingsSize = info.Size()
+	return pc
+}
+
+func (rt *DaemonRuntime) cachedDevices(st *State) ([]LANDevice, map[string]string) {
 	rt.devMu.Lock()
 	defer rt.devMu.Unlock()
 
-	if rt.devMap != nil && time.Since(rt.devFetched) < 5*time.Second {
-		return rt.devMap
+	if rt.devMap != nil && rt.devState == st && time.Since(rt.devFetched) < 5*time.Second {
+		return rt.devList, rt.devMap
 	}
+	var list []LANDevice
 	m := map[string]string{}
 	if st != nil {
-		for _, d := range DiscoverLANDevices(st) {
+		list = DiscoverLANDevices(st)
+		for _, d := range list {
 			m[d.IP] = d.Name
 		}
 	}
+	rt.devState = st
+	rt.devList = list
 	rt.devMap = m
 	rt.devFetched = time.Now()
+	return list, m
+}
+
+func (rt *DaemonRuntime) cachedDevNames(st *State) map[string]string {
+	_, m := rt.cachedDevices(st)
 	return m
 }
 
@@ -285,7 +333,7 @@ func (rt *DaemonRuntime) writePollSnapshot() {
 	default:
 	}
 	st := rt.cachedState()
-	pc := LoadPingsCache(rt.sockPath)
+	pc := rt.cachedPings()
 	payload := map[string]interface{}{
 		"vpnOn":     st.VpnOn,
 		"serverId":  st.ServerID,
@@ -299,6 +347,66 @@ func (rt *DaemonRuntime) writePollSnapshot() {
 		return
 	}
 	out := filepath.Join(filepath.Dir(rt.sockPath), "poll.json")
+	tmp := out + ".tmp"
+	if os.WriteFile(tmp, append(b, '\n'), 0644) == nil {
+		_ = os.Rename(tmp, out)
+	}
+}
+
+func cloneStateWithPings(base *State, pc *PingsCache) *State {
+	cp := *base
+	if len(base.Subs) > 0 {
+		cp.Subs = make([]Subscription, len(base.Subs))
+		copy(cp.Subs, base.Subs)
+		if pc != nil && len(pc.Nodes) > 0 {
+			for si := range cp.Subs {
+				if len(cp.Subs[si].Servers) == 0 {
+					continue
+				}
+				srvs := make([]ServerNode, len(cp.Subs[si].Servers))
+				copy(srvs, cp.Subs[si].Servers)
+				for ni := range srvs {
+					if snap, ok := pc.Nodes[srvs[ni].ID]; ok {
+						if snap.Ping != nil {
+							v := *snap.Ping
+							srvs[ni].Ping = &v
+						} else {
+							srvs[ni].Ping = nil
+						}
+						srvs[ni].Dead = snap.Dead
+						srvs[ni].FailCount = snap.FailCount
+					}
+				}
+				cp.Subs[si].Servers = srvs
+			}
+		}
+	}
+	return &cp
+}
+
+func (rt *DaemonRuntime) writeOverviewSnapshot() {
+	select {
+	case <-rt.stopCh:
+		return
+	default:
+	}
+	base := rt.cachedState()
+	pc := rt.cachedPings()
+	devs, _ := rt.cachedDevices(base)
+	st := cloneStateWithPings(base, pc)
+	payload := FullViewResponse{
+		State:       st,
+		Live:        rt.liveStatusSnapshot(),
+		Devices:     devs,
+		CoreVersion: core.Version(),
+		PingRev:     pc.Rev,
+		Pinging:     pc.Pinging || rt.pingRunning.Load(),
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	out := filepath.Join(filepath.Dir(rt.sockPath), "overview.json")
 	tmp := out + ".tmp"
 	if os.WriteFile(tmp, append(b, '\n'), 0644) == nil {
 		_ = os.Rename(tmp, out)
@@ -328,16 +436,20 @@ func (rt *DaemonRuntime) maybeWriteConnsSnapshot() {
 
 func (rt *DaemonRuntime) statsLoop(wdCh chan<- wdTick) {
 	var prevRx, prevTx, prevFail int64
+	var unreclaimedBytes int64
+	var idleTicks, tickCount, peakActive int
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
 	sm, _ := rt.instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	overviewPath := filepath.Join(filepath.Dir(rt.sockPath), "overview.json")
 
 	for {
 		select {
 		case <-rt.stopCh:
 			return
 		case now := <-t.C:
+			tickCount++
 			rx, tx := rt.readProxyTotals(sm)
 			var rxDelta, txDelta, failDelta int64
 			if rx >= prevRx {
@@ -351,6 +463,7 @@ func (rt *DaemonRuntime) statsLoop(wdCh chan<- wdTick) {
 			prevRx, prevTx = rx, tx
 			rt.rxTotal.Store(rx)
 			rt.txTotal.Store(tx)
+			unreclaimedBytes += rxDelta + txDelta
 
 			fails := dispatcher.TotalProxyFailures.Load()
 			if fails >= prevFail {
@@ -365,16 +478,40 @@ func (rt *DaemonRuntime) statsLoop(wdCh chan<- wdTick) {
 
 			// Prune closed connections older than 60s.
 			rt.mu.Lock()
+			actCount := len(rt.active)
 			kept := rt.recent[:0]
 			for _, it := range rt.recent {
 				if now.Sub(it.closedAt) <= 60*time.Second {
 					kept = append(kept, it)
 				}
 			}
+			for i := len(kept); i < len(rt.recent); i++ {
+				rt.recent[i] = nil
+			}
 			rt.recent = kept
 			rt.mu.Unlock()
 
+			if actCount > peakActive {
+				peakActive = actCount
+			}
+			if rxDelta+txDelta < 64*1024 {
+				idleTicks++
+				if idleTicks >= 10 && (unreclaimedBytes >= 16<<20 || (peakActive >= 120 && actCount < 80)) {
+					unreclaimedBytes = 0
+					peakActive = actCount
+					idleTicks = 0
+					go releaseIdleMemory()
+				}
+			} else {
+				idleTicks = 0
+			}
+
 			rt.writePollSnapshot()
+			if tickCount%3 == 0 {
+				rt.writeOverviewSnapshot()
+			} else if _, err := os.Stat(overviewPath); err != nil {
+				rt.writeOverviewSnapshot()
+			}
 			rt.maybeWriteConnsSnapshot()
 		}
 	}
@@ -416,6 +553,8 @@ func (rt *DaemonRuntime) handleSwitch(w http.ResponseWriter, _ *http.Request) {
 	}
 	rt.syncConfigPB(st)
 	rt.writePollSnapshot()
+	rt.writeOverviewSnapshot()
+	go releaseIdleMemory()
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
@@ -435,7 +574,12 @@ func (rt *DaemonRuntime) handleReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.syncConfigPB(st)
+	rt.devMu.Lock()
+	rt.devMap = nil
+	rt.devMu.Unlock()
 	rt.writePollSnapshot()
+	rt.writeOverviewSnapshot()
+	go releaseIdleMemory()
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
@@ -459,6 +603,7 @@ func (rt *DaemonRuntime) StartAsyncPing(subID string) {
 	onFlag := true
 	UpdatePingsCache(rt.sockPath, &onFlag, nil)
 	rt.writePollSnapshot()
+	rt.writeOverviewSnapshot()
 
 	go func() {
 		defer func() {
@@ -466,11 +611,13 @@ func (rt *DaemonRuntime) StartAsyncPing(subID string) {
 			UpdatePingsCache(rt.sockPath, &offFlag, nil)
 			rt.pingRunning.Store(false)
 			rt.writePollSnapshot()
-			debug.FreeOSMemory()
+			rt.writeOverviewSnapshot()
+			releaseIdleMemory()
 		}()
 
 		RunBatchedPingJob(rt.statePath, rt.sockPath, subID, func() {
 			rt.writePollSnapshot()
+			rt.writeOverviewSnapshot()
 		})
 
 		st, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath)
@@ -711,7 +858,9 @@ func InvalidatePollCache(sockPath string) {
 	if sockPath == "" {
 		sockPath = DefaultControlSck
 	}
-	_ = os.Remove(filepath.Join(filepath.Dir(sockPath), "poll.json"))
+	dir := filepath.Dir(sockPath)
+	_ = os.Remove(filepath.Join(dir, "poll.json"))
+	_ = os.Remove(filepath.Join(dir, "overview.json"))
 }
 
 func QueryDaemonStatus(sockPath string) LiveStatus {

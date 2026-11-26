@@ -868,6 +868,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		if err != nil {
 			return nil, err
 		}
+		InvalidatePollCache(sockPath)
 		if vpnOn {
 			reloadFirewallOnly(true)
 		}
@@ -1031,6 +1032,7 @@ func applyServiceState(on bool, flushConns bool) {
 }
 
 func reloadFirewallOnly(flushConns bool) {
+	InvalidatePollCache(DefaultControlSck)
 	fw := "/usr/libexec/keqwrt/firewall.sh"
 	if _, err := os.Stat(fw); err != nil {
 		return
