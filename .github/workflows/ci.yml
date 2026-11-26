@@ -26,17 +26,21 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y squashfs-tools nftables
+          sudo apt-get install -y squashfs-tools nftables curl
 
       - name: Check shell and LuCI view syntax
         run: |
-          for shf in build.sh pack.sh openwrt/build-packages.sh openwrt/install.sh \
-                     tool/prepare-core.sh tool/export-core.sh \
-                     openwrt/files/etc/init.d/keqwrt \
-                     openwrt/files/etc/uci-defaults/99-keqwrt \
-                     openwrt/files/usr/libexec/keqwrt/firewall.sh \
-                     openwrt/files/usr/libexec/rpcd/luci.keqwrt; do
-            sh -n "$shf"
+          for bf in build.sh pack.sh openwrt/build-packages.sh \
+                    tool/prepare-core.sh tool/export-core.sh; do
+            bash -n "$bf"
+          done
+          for sf in openwrt/install.sh \
+                    openwrt/files/etc/init.d/keqwrt \
+                    openwrt/files/etc/uci-defaults/99-keqwrt \
+                    openwrt/files/usr/libexec/keqwrt/firewall.sh \
+                    openwrt/files/usr/libexec/rpcd/luci.keqwrt \
+                    lite/openwrt/xray-lite.init; do
+            sh -n "$sf"
           done
           node --check openwrt/files/www/luci-static/resources/view/keqwrt.js
 
