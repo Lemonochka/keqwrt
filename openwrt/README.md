@@ -20,7 +20,7 @@ bash openwrt/build-packages.sh
 Скопируйте `install.sh` и архив своей архитектуры (или положите папку `dist/` на локальный HTTP-сервер) на роутер в `/tmp`:
 
 ```sh
-scp dist/install.sh dist/keqwrt-0.1.0-arm64.tar.gz root@192.168.1.1:/tmp/
+scp -O dist/install.sh dist/keqwrt-0.1.0-arm64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 ```
 

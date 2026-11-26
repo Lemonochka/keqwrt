@@ -45,7 +45,7 @@ keqwrt не предоставляет серверы. Для работы ну�
 Скопируйте `install.sh` и архив своей архитектуры в `/tmp` на роутере и запустите скрипт:
 
 ```sh
-scp install.sh keqwrt-<версия>-arm64.tar.gz root@192.168.1.1:/tmp/
+scp -O install.sh keqwrt-<версия>-arm64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 ```
 

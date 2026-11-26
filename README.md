@@ -45,7 +45,7 @@ Each release includes `SHA256SUMS` with the hash of every file. Releases are bui
 Copy `install.sh` and the archive for your router's architecture to `/tmp` and run the script:
 
 ```sh
-scp install.sh keqwrt-<version>-arm64.tar.gz root@192.168.1.1:/tmp/
+scp -O install.sh keqwrt-<version>-arm64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 ```
 
