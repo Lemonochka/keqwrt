@@ -3,6 +3,7 @@
 /bin-upx/
 /build/
 /dist/
+/release/
 /tools/
 /xray-src/
 test/www/
