@@ -1,0 +1,53 @@
+name: Bug report
+description: Crash, traffic leak, wrong routing or won't start
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Russian or English, whichever is easier.
+  - type: input
+    id: openwrt
+    attributes:
+      label: Router model and OpenWrt version
+      placeholder: "OpenWrt 24.10.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - arm64
+        - armv7
+        - mipsle
+        - mips
+        - amd64
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: keqwrt version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - TProxy
+        - Redirect
+        - not started / doesn't matter
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got instead. Steps to reproduce if you know them.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: System log from Settings in LuCI, output of nft list table inet keqwrt, or a screenshot. Remove subscription URLs, UUIDs, passwords and keys first.

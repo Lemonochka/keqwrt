@@ -1,0 +1,100 @@
+# Builds OpenWrt packages for all five router architectures on GitHub runners,
+# generates SHA256SUMS + build provenance attestation, and creates a draft release.
+# Started by hand: Actions -> release -> Run workflow.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create a draft release (off = only build, files stay in this run)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: '1.27.3'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION)"
+          if [ -z "$VER" ]; then echo "VERSION is empty" >&2; exit 1; fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y squashfs-tools nftables curl
+
+      - name: Prepare core and run tests
+        run: |
+          bash tool/prepare-core.sh
+          ( cd xray-src && go test -tags "lite,nolua,noquic,notun,noech,nobrowserdialer,noroots" ./lite/keqwrt )
+
+      - name: Build OpenWrt packages for all architectures
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash openwrt/build-packages.sh arm64 armv7 mipsle mips amd64
+
+      - name: Verify release artifacts and SHA256SUMS
+        env:
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          for a in arm64 armv7 mipsle mips amd64; do
+            for f in \
+              "keqwrt-$VER-$a.apk" \
+              "keqwrt-$VER-$a.tar.gz" \
+              "keqwrt-core_${VER}_${a}.ipk"; do
+              [ -f "dist/$f" ] || { echo "missing $f" >&2; ls -la dist; exit 1; }
+            done
+          done
+          for f in "luci-app-keqwrt_${VER}_all.ipk" "install.sh" "SHA256SUMS"; do
+            [ -f "dist/$f" ] || { echo "missing $f" >&2; ls -la dist; exit 1; }
+          done
+          ( cd dist && sha256sum -c SHA256SUMS )
+
+      - uses: actions/attest@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Draft release
+        if: inputs.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          ls -la dist
+          gh release create "v$VER" dist/* \
+            --draft --target "$GITHUB_SHA" --title "v$VER" \
+            --notes "Built by ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} from ${GITHUB_SHA}."
+
+      - name: Upload build artifacts without release
+        if: ${{ !inputs.draft }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
