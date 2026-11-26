@@ -18,6 +18,7 @@ jobs:
   cla:
     if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # PR code is not checked out or executed: pull_request_target carries a write token
       - uses: actions/github-script@v9
