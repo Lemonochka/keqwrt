@@ -219,9 +219,12 @@ func TestHotReloadAndRAMSnapshotsWithoutStateChurn(t *testing.T) {
 	}
 	defer rt.Close()
 
-	// 1. Live poll.json snapshot is written immediately in RAM dir
+	// 1. Live poll.json and overview.json snapshots are written immediately in RAM dir
 	if _, err := os.Stat(filepath.Join(shortDir, "poll.json")); err != nil {
 		t.Fatalf("expected poll.json snapshot in run dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(shortDir, "overview.json")); err != nil {
+		t.Fatalf("expected overview.json snapshot in run dir: %v", err)
 	}
 
 	// 2. Adding a rule hot-reloads the running daemon and answers check_domain over socket
@@ -275,5 +278,37 @@ func TestHotReloadAndRAMSnapshotsWithoutStateChurn(t *testing.T) {
 	}
 	if finalSt.DevModes["aa:bb:cc:dd:ee:01"] != "direct" || finalSt.DnsProxy != "https://9.9.9.9/dns-query" {
 		t.Fatalf("concurrent RPC lost state changes: devModes=%v dnsProxy=%s", finalSt.DevModes, finalSt.DnsProxy)
+	}
+}
+
+func TestServiceMemoryLimitsAndOverviewFastPath(t *testing.T) {
+	initBytes, err := os.ReadFile(filepath.Join("..", "..", "..", "openwrt", "files", "etc", "init.d", "keqwrt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calcIdx := bytes.Index(initBytes, []byte("calc_mem_mb()"))
+	if calcIdx < 0 {
+		t.Fatal("calc_mem_mb function not found in init.d/keqwrt")
+	}
+	calcBody := initBytes[calcIdx:]
+	if endIdx := bytes.Index(calcBody, []byte("\n}\n")); endIdx > 0 {
+		calcBody = calcBody[:endIdx]
+	}
+	if bytes.Contains(calcBody, []byte("echo 0")) {
+		t.Fatal("calc_mem_mb still leaves GOMEMLIMIT unbounded (echo 0) on >=512 MB routers")
+	}
+	if !bytes.Contains(initBytes, []byte(`limits nofile="32768 32768"`)) || !bytes.Contains(initBytes, []byte("respawn 3600 5 0")) {
+		t.Fatal("init.d/keqwrt missing raised nofile limit or unlimited respawn recovery")
+	}
+	if !bytes.Contains(initBytes, []byte("sync_clock_once")) || !bytes.Contains(initBytes, []byte("clock_synced")) {
+		t.Fatal("init.d/keqwrt missing once-per-boot clock sync guard")
+	}
+
+	rpcdBytes, err := os.ReadFile(filepath.Join("..", "..", "..", "openwrt", "files", "usr", "libexec", "rpcd", "luci.keqwrt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rpcdBytes, []byte(`"$2" = "get_overview"`)) || !bytes.Contains(rpcdBytes, []byte("$RUN_DIR/overview.json")) {
+		t.Fatal("luci.keqwrt missing RAM overview.json fast path")
 	}
 }
