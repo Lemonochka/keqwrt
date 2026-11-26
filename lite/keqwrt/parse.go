@@ -1,0 +1,895 @@
+package keqwrt
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil, errors.New("пустой ввод")
+	}
+
+	// Whole WireGuard / AmneziaWG INI config.
+	if strings.Contains(raw, "[Interface]") && strings.Contains(raw, "[Peer]") {
+		srv, err := parseWGIni(raw, "")
+		if err != nil {
+			return "", nil, err
+		}
+		return "", []ServerNode{srv}, nil
+	}
+
+	// Single https:// subscription URL.
+	lines := splitNonEmptyLines(raw)
+	if len(lines) == 1 && (strings.HasPrefix(lines[0], "https://") || strings.HasPrefix(lines[0], "http://")) {
+		return lines[0], nil, nil
+	}
+
+	// Try base64-encoded block if no URI scheme is visible.
+	if !strings.Contains(raw, "://") {
+		if dec, ok := tryBase64Decode(raw); ok {
+			if strings.Contains(dec, "[Interface]") && strings.Contains(dec, "[Peer]") {
+				srv, err := parseWGIni(dec, "")
+				if err != nil {
+					return "", nil, err
+				}
+				return "", []ServerNode{srv}, nil
+			}
+			lines = splitNonEmptyLines(dec)
+		}
+	}
+
+	var firstErr error
+	seen := map[string]bool{}
+	for _, line := range lines {
+		srv, perr := ParseServerURI(line)
+		if perr != nil {
+			if len(lines) == 1 {
+				return "", nil, perr
+			}
+			if firstErr == nil {
+				firstErr = perr
+			}
+			continue
+		}
+		base := srv.ID
+		for dup := 2; seen[srv.ID]; dup++ {
+			srv.ID = fmt.Sprintf("%s_%d", base, dup)
+		}
+		seen[srv.ID] = true
+		servers = append(servers, srv)
+	}
+	if len(servers) == 0 {
+		if firstErr != nil {
+			return "", nil, firstErr
+		}
+		return "", nil, errors.New("не найдено поддерживаемых ссылок (VLESS, Hysteria2, AmneziaWG)")
+	}
+	return "", servers, nil
+}
+
+// Preserve raw spaces and secondary '#' inside URI fragments (#🇷🇺 Сервер #1).
+func ParseServerURI(line string) (ServerNode, error) {
+	line = strings.TrimSpace(line)
+	head, frag, hasFrag := strings.Cut(line, "#")
+	head = strings.TrimSpace(head)
+
+	rawName := ""
+	if hasFrag {
+		if unesc, err := url.PathUnescape(frag); err == nil {
+			rawName = unesc
+		} else {
+			rawName = frag
+		}
+	}
+
+	lowHead := strings.ToLower(head)
+	if strings.HasPrefix(lowHead, "hy2://") || strings.HasPrefix(lowHead, "hysteria2://") || strings.HasPrefix(lowHead, "hysteria://") {
+		return parseHysteria2Raw(head, rawName)
+	}
+
+	u, err := url.Parse(head)
+	if err != nil {
+		return ServerNode{}, fmt.Errorf("некорректная ссылка: %w", err)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "vless":
+		return parseVLESS(u, rawName)
+	default:
+		return ServerNode{}, fmt.Errorf("неподдерживаемый протокол: %s", scheme)
+	}
+}
+
+func parseVLESS(u *url.URL, rawName string) (ServerNode, error) {
+	uuid := ""
+	if u.User != nil {
+		uuid = strings.TrimSpace(u.User.Username())
+		if unesc, err := url.PathUnescape(uuid); err == nil && unesc != "" {
+			uuid = unesc
+		}
+	}
+	if uuid == "" {
+		return ServerNode{}, errors.New("VLESS: отсутствует UUID")
+	}
+	host, port, err := splitHostPortDefault(u.Host, 443)
+	if err != nil {
+		return ServerNode{}, fmt.Errorf("VLESS: %w", err)
+	}
+	q := u.Query()
+	rawNet := strings.ToLower(strings.TrimSpace(firstNonEmpty(q.Get("type"), q.Get("network"), "tcp")))
+	netType := rawNet
+	switch rawNet {
+	case "tcp", "raw", "":
+		netType = "tcp"
+	case "xhttp", "splithttp":
+		netType = "xhttp"
+	case "grpc", "gun":
+		netType = "grpc"
+	case "ws", "websocket":
+		netType = "ws"
+	case "httpupgrade":
+		netType = "httpupgrade"
+	case "kcp", "mkcp":
+		netType = "kcp"
+	default:
+		return ServerNode{}, fmt.Errorf("VLESS: транспорт %q не поддерживается", rawNet)
+	}
+
+	sec := strings.ToLower(strings.TrimSpace(firstNonEmpty(q.Get("security"), "none")))
+	switch sec {
+	case "reality", "tls", "none", "":
+		if sec == "" {
+			sec = "none"
+		}
+	default:
+		return ServerNode{}, fmt.Errorf("VLESS: защита %q не поддерживается", sec)
+	}
+
+	if sec == "reality" && netType != "tcp" && netType != "xhttp" && netType != "grpc" {
+		return ServerNode{}, fmt.Errorf("VLESS Reality поддерживает транспорты tcp, xhttp и grpc (указан %s)", netType)
+	}
+
+	flow := strings.TrimSpace(q.Get("flow"))
+	if netType != "tcp" {
+		flow = ""
+	}
+
+	sni := firstNonEmpty(q.Get("sni"), q.Get("servername"), q.Get("peer"))
+	if sni == "" && sec == "tls" {
+		sni = firstNonEmpty(q.Get("host"), host)
+	}
+	fp := firstNonEmpty(q.Get("fp"), "chrome")
+	enc := firstNonEmpty(rawQueryParam(u.RawQuery, "encryption"), q.Get("encryption"), "none")
+	pinRaw := firstNonEmpty(
+		rawQueryParam(u.RawQuery, "pcs"),
+		rawQueryParam(u.RawQuery, "pinnedPeerCertSha256"),
+		rawQueryParam(u.RawQuery, "pinSHA256"),
+		rawQueryParam(u.RawQuery, "pinsha256"),
+		rawQueryParam(u.RawQuery, "pin"),
+	)
+	allowInsecure := isTruthyParam(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure"), q.Get("allow_insecure")))
+	vcn := firstNonEmpty(q.Get("vcn"), q.Get("verifyPeerCertByName"))
+
+	name, flag := cleanNameAndFlag(rawName, host)
+	srv := ServerNode{
+		Name:           name,
+		Flag:           flag,
+		Proto:          "VLESS",
+		Address:        host,
+		Port:           port,
+		UUID:           uuid,
+		Flow:           flow,
+		Encryption:     enc,
+		Transport:      netType,
+		Security:       sec,
+		SNI:            sni,
+		FP:             fp,
+		ALPN:           q.Get("alpn"),
+		RealityPBK:     firstNonEmpty(rawQueryParam(u.RawQuery, "pbk"), q.Get("pbk")),
+		RealitySID:     q.Get("sid"),
+		RealitySPX:     q.Get("spx"),
+		RealityPQV:     firstNonEmpty(rawQueryParam(u.RawQuery, "pqv"), rawQueryParam(u.RawQuery, "mldsa65Verify"), q.Get("pqv")),
+		CertPinHex:     normalizeCertPin(pinRaw),
+		AllowInsecure:  allowInsecure,
+		VerifyPeerName: vcn,
+	}
+
+	switch netType {
+	case "tcp":
+		if strings.EqualFold(q.Get("headerType"), "http") {
+			srv.HeaderType = "http"
+			srv.XHTTPPath = q.Get("path")
+			srv.XHTTPHost = q.Get("host")
+			srv.HTTPMethod = q.Get("method")
+		}
+	case "xhttp":
+		srv.XHTTPPath = firstNonEmpty(q.Get("path"), "/")
+		srv.XHTTPHost = firstNonEmpty(q.Get("host"), sni)
+		srv.XHTTPMode = firstNonEmpty(q.Get("mode"), "auto")
+		srv.XHTTPExtra = normalizeXHTTPExtra(q.Get("extra"), firstNonEmpty(q.Get("xPaddingBytes"), q.Get("x_padding_bytes")))
+	case "grpc":
+		srv.ServiceName = firstNonEmpty(q.Get("serviceName"), strings.TrimPrefix(q.Get("path"), "/"))
+		srv.Authority = q.Get("authority")
+		srv.MultiMode = strings.EqualFold(q.Get("mode"), "multi")
+	case "ws", "httpupgrade":
+		cleanPath, ed := extractEarlyData(firstNonEmpty(q.Get("path"), "/"), q.Get("ed"))
+		srv.WSPath = cleanPath
+		srv.WSHost = firstNonEmpty(q.Get("host"), sni)
+		srv.EarlyData = ed
+	case "kcp":
+		if mtu := intInRange(q.Get("mtu"), 21, 65535); mtu > 0 {
+			srv.KCPMTU = uint32(mtu)
+		}
+		if tti := intInRange(q.Get("tti"), 10, 1000); tti > 0 {
+			srv.KCPTTI = uint32(tti)
+		}
+		srv.KCPSeed = firstNonEmpty(q.Get("seed"), q.Get("path"))
+		ht := strings.ToLower(strings.TrimSpace(q.Get("headerType")))
+		if ht == "wechat-video" {
+			ht = "wechat"
+		}
+		if ht != "" && ht != "none" {
+			srv.HeaderType = ht
+		}
+	}
+
+	if sec == "reality" && srv.RealityPBK == "" {
+		return ServerNode{}, errors.New("VLESS Reality: отсутствует pbk (public key)")
+	}
+	srv.ID = computeServerNodeID(&srv)
+	return srv, nil
+}
+
+func parseHysteria2Raw(head, rawName string) (ServerNode, error) {
+	normalized, addrPorts := splitHysteriaPorts(head)
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return ServerNode{}, fmt.Errorf("Hysteria2: некорректная ссылка: %w", err)
+	}
+	q := u.Query()
+	if strings.EqualFold(u.Scheme, "hysteria") && isHysteriaV1Query(q) {
+		return ServerNode{}, errors.New("Hysteria v1 не поддерживается (используйте ссылку hy2:// или hysteria2://)")
+	}
+
+	auth := ""
+	if u.User != nil {
+		rawUser := u.User.String()
+		if unesc, err := url.PathUnescape(rawUser); err == nil && unesc != "" {
+			auth = unesc
+		} else {
+			auth = rawUser
+		}
+	}
+	auth = strings.TrimSpace(firstNonEmpty(auth, q.Get("auth"), q.Get("password")))
+	if auth == "" {
+		return ServerNode{}, errors.New("Hysteria2: отсутствует пароль (auth)")
+	}
+
+	host, port, err := splitHostPortDefault(u.Host, 443)
+	if err != nil {
+		return ServerNode{}, fmt.Errorf("Hysteria2: %w", err)
+	}
+
+	sni := firstNonEmpty(q.Get("sni"), q.Get("peer"), q.Get("host"), host)
+	pinRaw := firstNonEmpty(
+		rawQueryParam(u.RawQuery, "pinSHA256"),
+		rawQueryParam(u.RawQuery, "pinsha256"),
+		rawQueryParam(u.RawQuery, "pin"),
+		rawQueryParam(u.RawQuery, "pcs"),
+		rawQueryParam(u.RawQuery, "pinnedPeerCertSha256"),
+	)
+	allowInsecure := isTruthyParam(firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure"), q.Get("allow_insecure")))
+	vcn := firstNonEmpty(q.Get("vcn"), q.Get("verifyPeerCertByName"))
+	obfsPass := firstNonEmpty(q.Get("obfs-password"), q.Get("obfs_password"), q.Get("obfspassword"))
+	mport := firstNonEmpty(q.Get("mport"), q.Get("ports"), addrPorts)
+	hopInt := firstNonEmpty(q.Get("hop-interval"), q.Get("hop_interval"), q.Get("hopinterval"))
+	up := firstNonEmpty(q.Get("up"), q.Get("upmbps"))
+	down := firstNonEmpty(q.Get("down"), q.Get("downmbps"))
+
+	name, flag := cleanNameAndFlag(rawName, host)
+	srv := ServerNode{
+		Name:           name,
+		Flag:           flag,
+		Proto:          "HY2",
+		Address:        host,
+		Port:           port,
+		Security:       "tls",
+		SNI:            sni,
+		ALPN:           firstNonEmpty(q.Get("alpn"), "h3"),
+		CertPinHex:     normalizeCertPin(pinRaw),
+		AllowInsecure:  allowInsecure,
+		VerifyPeerName: vcn,
+		Hy2Auth:        auth,
+		Hy2Obfs:        strings.ToLower(strings.TrimSpace(q.Get("obfs"))),
+		Hy2ObfsPass:    obfsPass,
+		Hy2MPort:       mport,
+		Hy2HopInt:      hopInt,
+		Hy2Up:          up,
+		Hy2Down:        down,
+	}
+	srv.ID = computeServerNodeID(&srv)
+	return srv, nil
+}
+
+// Split Hysteria2 port ranges/lists out of authority (e.g. hy2://pass@1.2.3.4:20000-50000/?sni=...).
+func splitHysteriaPorts(line string) (normalized string, ports string) {
+	idx := strings.Index(line, "://")
+	if idx < 0 {
+		return line, ""
+	}
+	schemeHead := line[:idx+3]
+	rest := line[idx+3:]
+
+	authority := rest
+	tail := ""
+	if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+		authority = rest[:cut]
+		tail = rest[cut:]
+	}
+	userInfo := ""
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userInfo = authority[:at+1]
+		authority = authority[at+1:]
+	}
+	if strings.Contains(authority, "]") {
+		// Bracketed IPv6: check if there's a port range after "]:"
+		rb := strings.LastIndexByte(authority, ']')
+		if rb+1 >= len(authority) || authority[rb+1] != ':' {
+			return line, ""
+		}
+		hostPart := authority[:rb+1]
+		portSpec := authority[rb+2:]
+		if !strings.ContainsAny(portSpec, ",-") {
+			return line, ""
+		}
+		first := portSpec
+		if sep := strings.IndexAny(portSpec, ",-"); sep >= 0 {
+			first = portSpec[:sep]
+		}
+		if first == "" {
+			return line, ""
+		}
+		return schemeHead + userInfo + hostPart + ":" + first + tail, portSpec
+	}
+
+	colon := strings.LastIndexByte(authority, ':')
+	if colon < 0 {
+		return line, ""
+	}
+	hostPart := authority[:colon]
+	portSpec := authority[colon+1:]
+	if !strings.ContainsAny(portSpec, ",-") {
+		return line, ""
+	}
+	first := portSpec
+	if sep := strings.IndexAny(portSpec, ",-"); sep >= 0 {
+		first = portSpec[:sep]
+	}
+	if first == "" {
+		return line, ""
+	}
+	return schemeHead + userInfo + hostPart + ":" + first + tail, portSpec
+}
+
+func isHysteriaV1Query(q url.Values) bool {
+	if strings.TrimSpace(q.Get("version")) == "1" {
+		return true
+	}
+	for _, k := range []string{"obfsParam", "protocol", "auth_str"} {
+		if strings.TrimSpace(q.Get(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Read query value using percent-unescaping instead of form-decoding so '+' in base64 pins stays '+'.
+func rawQueryParam(rawQuery, key string) string {
+	for _, pair := range strings.Split(rawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if uk, err := url.PathUnescape(k); err == nil {
+			k = uk
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), key) {
+			continue
+		}
+		if uv, err := url.PathUnescape(v); err == nil {
+			v = uv
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isTruthyParam(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractEarlyData(rawPath, edParam string) (string, uint32) {
+	var ed uint32
+	if n, err := strconv.ParseUint(strings.TrimSpace(edParam), 10, 32); err == nil && n > 0 {
+		ed = uint32(n)
+	}
+	basePath, queryPart, hasQ := strings.Cut(rawPath, "?")
+	if basePath == "" {
+		basePath = "/"
+	} else if !strings.HasPrefix(basePath, "/") {
+		basePath = "/" + basePath
+	}
+	if !hasQ || queryPart == "" {
+		return basePath, ed
+	}
+	var kept []string
+	for _, kv := range strings.Split(queryPart, "&") {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "ed") {
+			if n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 32); err == nil && n > 0 && ed == 0 {
+				ed = uint32(n)
+			}
+			continue
+		}
+		if kv != "" {
+			kept = append(kept, kv)
+		}
+	}
+	if len(kept) > 0 {
+		return basePath + "?" + strings.Join(kept, "&"), ed
+	}
+	return basePath, ed
+}
+
+func normalizeXHTTPExtra(rawExtra, xPad string) string {
+	m := map[string]interface{}{}
+	if s := strings.TrimSpace(rawExtra); s != "" {
+		var parsed map[string]interface{}
+		if err := json.Unmarshal([]byte(s), &parsed); err == nil && parsed != nil {
+			m = parsed
+		}
+	}
+	if xp := strings.TrimSpace(xPad); xp != "" {
+		if _, exists := m["xPaddingBytes"]; !exists {
+			m["xPaddingBytes"] = xp
+		}
+	}
+	if len(m) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func intInRange(raw string, minVal, maxVal int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < minVal || n > maxVal {
+		return 0
+	}
+	return n
+}
+
+var awgAllowedKeys = map[string]bool{
+	"jc": true, "jmin": true, "jmax": true,
+	"s1": true, "s2": true, "s3": true, "s4": true,
+	"h1": true, "h2": true, "h3": true, "h4": true,
+	"i1": true, "i2": true, "i3": true, "i4": true, "i5": true,
+}
+
+func parseWGIni(raw, fallbackName string) (ServerNode, error) {
+	section := ""
+	var privKey, pubKey, psk, endpoint, commentName string
+	var addrs, dnsList []string
+	var mtu int32 = 1420
+	var keepAlive uint32
+	awgMap := map[string]string{}
+
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			if commentName == "" {
+				c := strings.TrimSpace(strings.TrimLeft(trimmed, "#;"))
+				if len(c) > 0 && len(c) < 48 && !strings.Contains(c, "=") {
+					commentName = c
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		switch section {
+		case "interface":
+			switch k {
+			case "privatekey":
+				privKey = v
+			case "address":
+				for _, p := range strings.Split(v, ",") {
+					if p = strings.TrimSpace(p); p != "" {
+						addrs = append(addrs, p)
+					}
+				}
+			case "dns":
+				for _, p := range strings.Split(v, ",") {
+					p = strings.TrimSpace(p)
+					if net.ParseIP(p) != nil {
+						dnsList = append(dnsList, p)
+					}
+				}
+			case "mtu":
+				if n, err := strconv.Atoi(v); err == nil && n >= 576 && n <= 9000 {
+					mtu = int32(n)
+				}
+			default:
+				if awgAllowedKeys[k] && v != "" {
+					awgMap[k] = v
+				}
+			}
+		case "peer":
+			switch k {
+			case "publickey":
+				pubKey = v
+			case "presharedkey":
+				psk = v
+			case "endpoint":
+				endpoint = v
+			case "persistentkeepalive":
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					keepAlive = uint32(n)
+				}
+			}
+		}
+	}
+
+	if privKey == "" || pubKey == "" || endpoint == "" {
+		return ServerNode{}, errors.New("AmneziaWG/WireGuard: нужны PrivateKey, PublicKey и Endpoint")
+	}
+	host, port, err := splitHostPortDefault(endpoint, 51820)
+	if err != nil {
+		return ServerNode{}, fmt.Errorf("AmneziaWG Endpoint: %w", err)
+	}
+	if len(addrs) == 0 {
+		addrs = []string{"10.66.66.2/32"}
+	}
+
+	var awgBuilder strings.Builder
+	if len(awgMap) > 0 {
+		keys := make([]string, 0, len(awgMap))
+		for k := range awgMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			awgBuilder.WriteString(k + "=" + awgMap[k] + "\n")
+		}
+	}
+
+	titleSrc := firstNonEmpty(fallbackName, commentName)
+	name, flag := cleanNameAndFlag(titleSrc, host)
+	srv := ServerNode{
+		Name:        name,
+		Flag:        flag,
+		Proto:       "AWG",
+		Address:     host,
+		Port:        port,
+		WGPrivKey:   privKey,
+		WGPubKey:    pubKey,
+		WGPSK:       psk,
+		WGAddresses: addrs,
+		WGDNS:       dnsList,
+		WGMTU:       mtu,
+		WGKeepAlive: keepAlive,
+		WGAmnezia:   awgBuilder.String(),
+	}
+	srv.ID = computeServerNodeID(&srv)
+	return srv, nil
+}
+
+// FetchSubscription pulls a subscription directly first, falling back to running tunnel if blocked.
+func FetchSubscription(subURL string, existingID string) (Subscription, error) {
+	body, hdr, err := fetchURLWithFallback(subURL, 12*time.Second)
+	if err != nil {
+		return Subscription{}, err
+	}
+	_, servers, err := ParseInput(string(body))
+	if err != nil {
+		return Subscription{}, err
+	}
+
+	id := existingID
+	if id == "" {
+		id = randID("sub_")
+	}
+	name := decodeProfileTitle(hdr.Get("Profile-Title"))
+	if name == "" {
+		if u, err := url.Parse(subURL); err == nil && u.Hostname() != "" {
+			name = u.Hostname()
+		} else {
+			name = "Подписка"
+		}
+	}
+	used, total, exp := parseUserinfo(hdr.Get("Subscription-Userinfo"))
+	intervalH := 12
+	if iv, err := strconv.Atoi(strings.TrimSpace(hdr.Get("Profile-Update-Interval"))); err == nil && iv > 0 && iv <= 720 {
+		intervalH = iv
+	}
+	return Subscription{
+		ID:        id,
+		Name:      name,
+		URL:       subURL,
+		UsedBytes: used,
+		Total:     total,
+		Expire:    exp,
+		IntervalH: intervalH,
+		UpdatedAt: time.Now().Unix(),
+		Servers:   servers,
+	}, nil
+}
+
+func fetchURLWithFallback(rawURL string, timeout time.Duration) ([]byte, http.Header, error) {
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", "keqwrt/0.1 (Xray)")
+	resp, err := client.Do(req)
+	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		defer resp.Body.Close()
+		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if rerr == nil {
+			return b, resp.Header, nil
+		}
+		err = rerr
+	} else if resp != nil {
+		resp.Body.Close()
+		if err == nil {
+			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+	}
+
+	// Direct failed (likely ISP block): retry via running xray-lite control socket.
+	if b, hdr, perr := fetchViaDaemonTunnel(rawURL); perr == nil {
+		return b, hdr, nil
+	}
+	return nil, nil, err
+}
+
+func decodeProfileTitle(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(v), "base64:") {
+		if dec, ok := tryBase64Decode(strings.TrimSpace(v[7:])); ok {
+			return strings.TrimSpace(dec)
+		}
+	}
+	return v
+}
+
+func parseUserinfo(h string) (used, total, expire int64) {
+	var up, down int64
+	for _, part := range strings.Split(h, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "upload":
+			up = n
+		case "download":
+			down = n
+		case "total":
+			total = n
+		case "expire":
+			expire = n
+		}
+	}
+	return up + down, total, expire
+}
+
+func tryBase64Decode(s string) (string, bool) {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s)
+	clean = strings.TrimRight(clean, "=")
+	if clean == "" {
+		return "", false
+	}
+	var b []byte
+	var err error
+	if strings.ContainsAny(clean, "-_") {
+		b, err = base64.RawURLEncoding.DecodeString(clean)
+	} else {
+		b, err = base64.RawStdEncoding.DecodeString(clean)
+	}
+	if err != nil || !utf8.Valid(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
+func splitNonEmptyLines(s string) []string {
+	var out []string
+	for _, l := range strings.Split(strings.ReplaceAll(s, "\r", ""), "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func splitHostPortDefault(hostport string, defPort uint16) (string, uint16, error) {
+	if host, portStr, err := net.SplitHostPort(hostport); err == nil {
+		p, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil || p == 0 {
+			return "", 0, errors.New("некорректный порт")
+		}
+		return strings.Trim(host, "[]"), uint16(p), nil
+	}
+	h := strings.Trim(hostport, "[]")
+	if h == "" {
+		return "", 0, errors.New("пустой адрес сервера")
+	}
+	return h, defPort, nil
+}
+
+// Extract regional-indicator emoji (🇫🇮 -> FI) and clean up display title.
+func cleanNameAndFlag(rawName, fallbackHost string) (name, flag string) {
+	runes := []rune(strings.TrimSpace(rawName))
+	var kept []rune
+	for i := 0; i < len(runes); i++ {
+		if i+1 < len(runes) && isRegionalIndicator(runes[i]) && isRegionalIndicator(runes[i+1]) {
+			if flag == "" {
+				flag = string([]rune{'A' + (runes[i] - 0x1F1E6), 'A' + (runes[i+1] - 0x1F1E6)})
+			}
+			i++
+			continue
+		}
+		kept = append(kept, runes[i])
+	}
+	name = strings.TrimSpace(string(kept))
+	if flag == "" {
+		flag = guessCountryFlag(name + " " + fallbackHost)
+	}
+	if name == "" {
+		name = fallbackHost
+	}
+	return name, flag
+}
+
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+var countryHints = []struct {
+	code string
+	keys []string
+}{
+	{"FI", []string{"финлян", "finland", "helsinki", ".fi"}},
+	{"DE", []string{"герман", "франкфурт", "germany", "frankfurt", "falkenstein", ".de"}},
+	{"NL", []string{"нидерланд", "голланд", "амстердам", "netherlands", "amsterdam", ".nl"}},
+	{"SE", []string{"швеци", "стокгольм", "sweden", "stockholm", ".se"}},
+	{"PL", []string{"польш", "варшав", "poland", "warsaw", ".pl"}},
+	{"EE", []string{"эстон", "таллин", "estonia", "tallinn"}},
+	{"LV", []string{"латви", "рига", "latvia", "riga"}},
+	{"LT", []string{"литв", "вильнюс", "lithuania", "vilnius"}},
+	{"GB", []string{"великобрит", "англи", "лондон", "uk", "london", "britain"}},
+	{"FR", []string{"франци", "париж", "france", "paris"}},
+	{"US", []string{"сша", "америк", "чикаго", "феникс", "майами", "usa", "united states", "new york", "miami", "chicago", "phoenix"}},
+	{"TR", []string{"турци", "стамбул", "turkey", "istanbul"}},
+	{"KZ", []string{"казах", "алмат", "kazakhstan", "almaty"}},
+	{"AT", []string{"австри", "вена", "austria", "vienna"}},
+	{"CH", []string{"швейцар", "цюрих", "switzerland", "zurich"}},
+	{"RU", []string{"росси", "москв", "спб", "дача", "russia", "moscow"}},
+}
+
+func guessCountryFlag(s string) string {
+	low := strings.ToLower(s)
+	for _, h := range countryHints {
+		for _, k := range h.keys {
+			if strings.Contains(low, k) {
+				return h.code
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeCertPin(pin string) string {
+	pin = strings.TrimSpace(pin)
+	if pin == "" {
+		return ""
+	}
+	low := strings.ToLower(pin)
+	low = strings.TrimPrefix(low, "sha256/")
+	low = strings.TrimPrefix(low, "sha256:")
+	cleanHex := strings.ReplaceAll(low, ":", "")
+	if len(cleanHex) == 64 {
+		if _, err := hex.DecodeString(cleanHex); err == nil {
+			return cleanHex
+		}
+	}
+	if b, ok := decodeKeyBytes(pin); ok && len(b) == 32 {
+		return hex.EncodeToString(b)
+	}
+	return ""
+}
+
+func decodeKeyBytes(s string) ([]byte, bool) {
+	s = strings.TrimSpace(strings.TrimRight(s, "="))
+	if s == "" {
+		return nil, false
+	}
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		return b, true
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, true
+	}
+	return nil, false
+}
+
+func stableNodeID(parts ...interface{}) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%v|", p)
+	}
+	return "n_" + hex.EncodeToString(h.Sum(nil))[:10]
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}

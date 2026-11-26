@@ -1,0 +1,17 @@
+/bin/
+/bin-sqfs/
+/bin-upx/
+/build/
+/dist/
+/tools/
+/xray-src/
+test/www/
+test/*.log
+test/*.pb
+test/*.run.json
+test/client.noawg.json
+test/dnsprobe
+*.swp
+.DS_Store
+.idea/
+.vscode/

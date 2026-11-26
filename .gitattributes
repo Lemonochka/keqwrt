@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.go text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.patch text eol=lf
+openwrt/files/etc/init.d/* text eol=lf
+openwrt/files/etc/uci-defaults/* text eol=lf
+openwrt/files/usr/libexec/rpcd/* text eol=lf

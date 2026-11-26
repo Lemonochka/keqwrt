@@ -1,0 +1,85 @@
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "vless-raw",
+      "listen": "127.0.0.1",
+      "port": 4433,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "5c7bd1be-afa2-47a6-ace3-e2ba79625a39", "flow": "xtls-rprx-vision" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "target": "www.microsoft.com:443",
+          "serverNames": ["www.microsoft.com"],
+          "privateKey": "GHPuOKkCvji6u1TRdUa2Sy2a_wA4PquvPhBfuYdgblE",
+          "shortIds": ["6ba85179e30d4fc2"]
+        }
+      }
+    },
+    {
+      "tag": "vless-xhttp",
+      "listen": "127.0.0.1",
+      "port": 4434,
+      "protocol": "vless",
+      "settings": {
+        "clients": [{ "id": "5c7bd1be-afa2-47a6-ace3-e2ba79625a39" }],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": { "path": "/x7q", "mode": "auto" },
+        "security": "reality",
+        "realitySettings": {
+          "target": "www.microsoft.com:443",
+          "serverNames": ["www.microsoft.com"],
+          "privateKey": "GHPuOKkCvji6u1TRdUa2Sy2a_wA4PquvPhBfuYdgblE",
+          "shortIds": ["6ba85179e30d4fc2"]
+        }
+      }
+    },
+    {
+      "tag": "hy2",
+      "listen": "127.0.0.1",
+      "port": 4435,
+      "protocol": "hysteria",
+      "settings": { "version": 2, "clients": [{ "auth": "bench-hy2-pass" }] },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": { "version": 2 },
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": ["h3"],
+          "certificates": [{ "certificateFile": "__DIR__/hy.crt", "keyFile": "__DIR__/hy.key" }]
+        }
+      }
+    },
+    {
+      "tag": "awg",
+      "listen": "127.0.0.1",
+      "port": 51820,
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "2OP/Y4HXJPiPndS8XB1mYM5rsh/zZThW9eoYgN069UU=",
+        "peers": [{ "publicKey": "+z4S6ZSivfSAIe7sbnQc4qNh+xhYlbFaPVS7/OiGPFQ=", "allowedIPs": ["10.66.0.2/32"] }],
+        "amnezia": {
+          "jc": 4, "jmin": 40, "jmax": 70,
+          "s1": 52, "s2": 33, "s3": 17, "s4": 9,
+          "h1": "1206432101-1206432200", "h2": "1593729034-1593729133",
+          "h3": "1987412088-1987412187", "h4": "2105318412-2105318511",
+          "i1": "<b 0xc70000000108><r 24><t>"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": { "firewall": [{ "action": "allow", "ip": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] }] }
+    }
+  ]
+}

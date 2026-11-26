@@ -1,0 +1,37 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd service: runs xray-lite straight from a squashfs image.
+# The image stays compressed on flash; the kernel reads and unpacks only the
+# blocks the process touches and may drop them again under memory pressure.
+# Needs: kmod-loop (squashfs+xz are already in every OpenWrt kernel),
+#        ca-bundle (lite is built with noroots).
+# Untested on a real router yet.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+IMG=/usr/share/xray-lite/xray.sqfs
+MNT=/var/run/xray-lite/core
+CONF=/etc/xray-lite/config.pb
+MEM_MB=0   # soft Go memory limit; e.g. 8-16 on 64 MB routers, 0 = off
+
+mount_core() {
+	grep -q " $MNT squashfs " /proc/mounts && return 0
+	mkdir -p "$MNT"
+	mount -t squashfs -o loop,ro "$IMG" "$MNT"
+}
+
+start_service() {
+	mount_core || { echo "xray-lite: cannot mount $IMG (kmod-loop missing?)" >&2; return 1; }
+	procd_open_instance
+	procd_set_param command "$MNT/xray" -c "$CONF" -mem "$MEM_MB"
+	procd_set_param file "$CONF"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	umount "$MNT" 2>/dev/null
+}

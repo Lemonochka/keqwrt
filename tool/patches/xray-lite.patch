@@ -1,0 +1,1426 @@
+diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
+index cae9735..b727348 100644
+--- a/app/dispatcher/default.go
++++ b/app/dispatcher/default.go
+@@ -440,6 +440,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 	routingLink := routing_session.AsRoutingContext(ctx)
+ 	inTag := routingLink.GetInboundTag()
+ 	isPickRoute := 0
++	var pickedRule string
+ 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
+ 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
+ 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
+@@ -457,10 +458,11 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 			outTag := route.GetOutboundTag()
+ 			if h := d.ohm.GetHandler(outTag); h != nil {
+ 				isPickRoute = 2
+-				if route.GetRuleTag() == "" {
++				pickedRule = route.GetRuleTag()
++				if pickedRule == "" {
+ 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
+ 				} else {
+-					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
++					errors.LogInfo(ctx, "Hit route rule: [", pickedRule, "] so taking detour [", outTag, "] for [", destination, "]")
+ 				}
+ 				handler = h
+ 			} else {
+@@ -504,5 +506,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 		log.Record(accessMessage)
+ 	}
+ 
++	doneTrack := trackDispatch(ctx, inTag, ob.Tag, pickedRule, ob.OriginalTarget, destination, link)
++	if doneTrack != nil {
++		defer doneTrack()
++	}
+ 	handler.Dispatch(ctx, link)
+ }
+diff --git a/app/dispatcher/tracker_disabled.go b/app/dispatcher/tracker_disabled.go
+new file mode 100644
+index 0000000..d754bd4
+--- /dev/null
++++ b/app/dispatcher/tracker_disabled.go
+@@ -0,0 +1,14 @@
++//go:build !lite
++
++package dispatcher
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport"
++)
++
++func trackDispatch(_ context.Context, _, _, _ string, _, _ net.Destination, _ *transport.Link) func() {
++	return nil
++}
+diff --git a/app/dispatcher/tracker_lite.go b/app/dispatcher/tracker_lite.go
+new file mode 100644
+index 0000000..aa71c62
+--- /dev/null
++++ b/app/dispatcher/tracker_lite.go
+@@ -0,0 +1,145 @@
++//go:build lite
++
++package dispatcher
++
++import (
++	"context"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport"
++)
++
++type TrackedSession struct {
++	InboundTag  string
++	OutboundTag string
++	RuleTag     string
++	SrcIP       string
++	OrigDest    net.Destination
++	FinalDest   net.Destination
++	UpBytes     atomic.Int64
++	DownBytes   atomic.Int64
++}
++
++var (
++	OnTrackSession      func(s *TrackedSession) func()
++	TotalProxyUpBytes   atomic.Int64
++	TotalProxyDownBytes atomic.Int64
++	TotalProxyFailures  atomic.Int64
++)
++
++func isInternalTraffic(inTag, outTag string) bool {
++	switch inTag {
++	case "", "in-dns", "in-dns6", "dns-direct", "dns-proxy", "dns-internal":
++		return true
++	}
++	return outTag == "dns-out"
++}
++
++func trackDispatch(ctx context.Context, inTag, outTag, ruleTag string, orig, dest net.Destination, link *transport.Link) func() {
++	hook := OnTrackSession
++	if hook == nil || isInternalTraffic(inTag, outTag) {
++		return nil
++	}
++	var srcIP string
++	if ib := session.InboundFromContext(ctx); ib != nil && ib.Source.IsValid() {
++		srcIP = ib.Source.Address.String()
++	}
++	ts := &TrackedSession{
++		InboundTag:  inTag,
++		OutboundTag: outTag,
++		RuleTag:     ruleTag,
++		SrcIP:       srcIP,
++		OrigDest:    orig,
++		FinalDest:   dest,
++	}
++	done := hook(ts)
++	if done == nil {
++		return nil
++	}
++	var gUp, gDown *atomic.Int64
++	if outTag == "proxy" {
++		gUp = &TotalProxyUpBytes
++		gDown = &TotalProxyDownBytes
++	}
++	started := time.Now()
++	link.Reader = wrapCountedReader(link.Reader, &ts.UpBytes, gUp)
++	link.Writer = &countedWriter{Writer: link.Writer, cnt: &ts.DownBytes, gcnt: gDown}
++	return func() {
++		if outTag == "proxy" && orig.Network == net.Network_TCP && ts.UpBytes.Load() > 0 && ts.DownBytes.Load() == 0 && time.Since(started) < 15*time.Second {
++			TotalProxyFailures.Add(1)
++		}
++		done()
++	}
++}
++
++type countedWriter struct {
++	buf.Writer
++	cnt  *atomic.Int64
++	gcnt *atomic.Int64
++}
++
++func (w *countedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	n := int64(mb.Len())
++	err := w.Writer.WriteMultiBuffer(mb)
++	if err == nil && n > 0 {
++		w.cnt.Add(n)
++		if w.gcnt != nil {
++			w.gcnt.Add(n)
++		}
++	}
++	return err
++}
++
++func (w *countedWriter) Close() error { return common.Close(w.Writer) }
++func (w *countedWriter) Interrupt()   { common.Interrupt(w.Writer) }
++
++type countedReader struct {
++	buf.Reader
++	cnt  *atomic.Int64
++	gcnt *atomic.Int64
++}
++
++func (r *countedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	mb, err := r.Reader.ReadMultiBuffer()
++	if !mb.IsEmpty() {
++		n := int64(mb.Len())
++		r.cnt.Add(n)
++		if r.gcnt != nil {
++			r.gcnt.Add(n)
++		}
++	}
++	return mb, err
++}
++
++func (r *countedReader) Interrupt() { common.Interrupt(r.Reader) }
++
++type countedTimeoutReader struct {
++	countedReader
++	tr buf.TimeoutReader
++}
++
++func (r *countedTimeoutReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
++	mb, err := r.tr.ReadMultiBufferTimeout(d)
++	if !mb.IsEmpty() {
++		n := int64(mb.Len())
++		r.cnt.Add(n)
++		if r.gcnt != nil {
++			r.gcnt.Add(n)
++		}
++	}
++	return mb, err
++}
++
++// Preserve exact TimeoutReader presence: UDP and copy paths branch on type assertion.
++func wrapCountedReader(r buf.Reader, cnt, gcnt *atomic.Int64) buf.Reader {
++	base := countedReader{Reader: r, cnt: cnt, gcnt: gcnt}
++	if tr, ok := r.(buf.TimeoutReader); ok {
++		return &countedTimeoutReader{countedReader: base, tr: tr}
++	}
++	return &base
++}
+diff --git a/app/dns/dns.go b/app/dns/dns.go
+index e452bda..ba79872 100644
+--- a/app/dns/dns.go
++++ b/app/dns/dns.go
+@@ -20,7 +20,7 @@ import (
+ 
+ // DNS is a DNS rely server.
+ type DNS struct {
+-	sync.Mutex
++	sync.RWMutex
+ 	disableFallback        bool
+ 	disableFallbackIfMatch bool
+ 	enableParallelQuery    bool
+@@ -221,6 +221,8 @@ func (s *DNS) IsOwnLink(ctx context.Context) bool {
+ 	if inbound == nil {
+ 		return false
+ 	}
++	s.RLock()
++	defer s.RUnlock()
+ 	for _, client := range s.clients {
+ 		if client.tag == inbound.Tag {
+ 			return true
+@@ -240,6 +242,8 @@ func (s *DNS) IsOwnLink(ctx context.Context) bool {
+ // single local one makes some query reach the system resolver even when
+ // independent upstreams are configured alongside it.
+ func (s *DNS) MayUseSystemResolver() bool {
++	s.RLock()
++	defer s.RUnlock()
+ 	if len(s.clients) == 0 {
+ 		return true
+ 	}
+@@ -259,13 +263,21 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ 		return nil, 0, errors.New("empty domain name")
+ 	}
+ 
+-	if s.checkSystem {
++	s.RLock()
++	checkSystem := s.checkSystem
++	ipOpt := *s.ipOption
++	hosts := s.hosts
++	script := s.script
++	enableParallel := s.enableParallelQuery
++	s.RUnlock()
++
++	if checkSystem {
+ 		supportIPv4, supportIPv6 := utils.CheckRoutes()
+ 		option.IPv4Enable = option.IPv4Enable && supportIPv4
+ 		option.IPv6Enable = option.IPv6Enable && supportIPv6
+ 	} else {
+-		option.IPv4Enable = option.IPv4Enable && s.ipOption.IPv4Enable
+-		option.IPv6Enable = option.IPv6Enable && s.ipOption.IPv6Enable
++		option.IPv4Enable = option.IPv4Enable && ipOpt.IPv4Enable
++		option.IPv6Enable = option.IPv6Enable && ipOpt.IPv6Enable
+ 	}
+ 
+ 	if !option.IPv4Enable && !option.IPv6Enable {
+@@ -273,7 +285,7 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ 	}
+ 
+ 	// Static host lookup
+-	switch addrs, err := s.hosts.Lookup(domain, option); {
++	switch addrs, err := hosts.Lookup(domain, option); {
+ 	case err != nil:
+ 		if go_errors.Is(err, dns.ErrEmptyResponse) {
+ 			return nil, 0, dns.ErrEmptyResponse
+@@ -296,10 +308,10 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ 	}
+ 
+ 	// Name servers lookup
+-	if s.script != nil {
+-		return s.script.query(domain, option)
++	if script != nil {
++		return script.query(domain, option)
+ 	}
+-	if s.enableParallelQuery {
++	if enableParallel {
+ 		return s.parallelQuery(domain, option)
+ 	} else {
+ 		return s.serialQuery(domain, option)
+@@ -307,6 +319,8 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
+ }
+ 
+ func (s *DNS) sortClients(domain string) []*Client {
++	s.RLock()
++	defer s.RUnlock()
+ 	clients := make([]*Client, 0, len(s.clients))
+ 	clientUsed := make([]bool, len(s.clients))
+ 	clientNames := make([]string, 0, len(s.clients))
+diff --git a/app/dns/lua.go b/app/dns/lua.go
+index 1377f57..95590f9 100644
+--- a/app/dns/lua.go
++++ b/app/dns/lua.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package dns
+ 
+ import (
+diff --git a/app/dns/lua_benchmark_test.go b/app/dns/lua_benchmark_test.go
+index 245492f..d8e2181 100644
+--- a/app/dns/lua_benchmark_test.go
++++ b/app/dns/lua_benchmark_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package dns
+ 
+ import (
+diff --git a/app/dns/lua_test.go b/app/dns/lua_test.go
+index d8c6473..1d580f2 100644
+--- a/app/dns/lua_test.go
++++ b/app/dns/lua_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package dns
+ 
+ import (
+diff --git a/app/dns/nameserver_quic.go b/app/dns/nameserver_quic.go
+index 058d25b..83d1e51 100644
+--- a/app/dns/nameserver_quic.go
++++ b/app/dns/nameserver_quic.go
+@@ -1,3 +1,5 @@
++//go:build !noquic
++
+ package dns
+ 
+ import (
+diff --git a/app/dns/nameserver_quic_disabled.go b/app/dns/nameserver_quic_disabled.go
+new file mode 100644
+index 0000000..1c1da9b
+--- /dev/null
++++ b/app/dns/nameserver_quic_disabled.go
+@@ -0,0 +1,17 @@
++//go:build noquic
++
++package dns
++
++import (
++	"net/url"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++)
++
++// QUICNameServer is unavailable when built with noquic (drops quic-go).
++type QUICNameServer struct{ Server }
++
++func NewQUICNameServer(*url.URL, bool, bool, uint32, net.IP) (*QUICNameServer, error) {
++	return nil, errors.New("DNS-over-QUIC is not supported in this build (noquic)")
++}
+diff --git a/app/dns/nameserver_quic_test.go b/app/dns/nameserver_quic_test.go
+index 83212dc..f8fda76 100644
+--- a/app/dns/nameserver_quic_test.go
++++ b/app/dns/nameserver_quic_test.go
+@@ -1,3 +1,5 @@
++//go:build !noquic
++
+ package dns_test
+ 
+ import (
+diff --git a/app/dns/reload_lite.go b/app/dns/reload_lite.go
+new file mode 100644
+index 0000000..4bb0fd9
+--- /dev/null
++++ b/app/dns/reload_lite.go
+@@ -0,0 +1,20 @@
++package dns
++
++func (s *DNS) Reload(config *Config) error {
++	next, err := New(s.ctx, config)
++	if err != nil {
++		return err
++	}
++	s.Lock()
++	s.hosts = next.hosts
++	s.ipOption = next.ipOption
++	s.clients = next.clients
++	s.domainMatcher = next.domainMatcher
++	s.matcherInfos = next.matcherInfos
++	s.disableFallback = next.disableFallback
++	s.disableFallbackIfMatch = next.disableFallbackIfMatch
++	s.enableParallelQuery = next.enableParallelQuery
++	s.checkSystem = next.checkSystem
++	s.Unlock()
++	return nil
++}
+diff --git a/app/dns/script.go b/app/dns/script.go
+index c4cae51..4d07a3b 100644
+--- a/app/dns/script.go
++++ b/app/dns/script.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package dns
+ 
+ import (
+diff --git a/app/dns/script_nolua.go b/app/dns/script_nolua.go
+new file mode 100644
+index 0000000..7edb4d4
+--- /dev/null
++++ b/app/dns/script_nolua.go
+@@ -0,0 +1,21 @@
++//go:build nolua
++
++package dns
++
++import (
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/features/dns"
++)
++
++type scriptEngine struct{}
++
++func newScriptEngine(string) (*scriptEngine, error) {
++	return nil, errors.New("DNS scripts are not supported in this build (nolua)")
++}
++
++func (*scriptEngine) start(*DNS) error { return nil }
++func (*scriptEngine) close()           {}
++func (*scriptEngine) query(string, dns.IPOption) ([]net.IP, uint32, error) {
++	return nil, 0, errors.New("DNS scripts are not supported in this build (nolua)")
++}
+diff --git a/app/dns/script_test.go b/app/dns/script_test.go
+index ae6f162..6d8dd8a 100644
+--- a/app/dns/script_test.go
++++ b/app/dns/script_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package dns
+ 
+ import (
+diff --git a/app/proxyman/inbound/hysteria.go b/app/proxyman/inbound/hysteria.go
+new file mode 100644
+index 0000000..2d7cdc3
+--- /dev/null
++++ b/app/proxyman/inbound/hysteria.go
+@@ -0,0 +1,18 @@
++//go:build !nohysteria
++
++package inbound
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/proxy"
++	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
++	"github.com/xtls/xray-core/transport/internet/hysteria"
++)
++
++func withHysteriaValidator(ctx context.Context, p proxy.Inbound) context.Context {
++	if v, ok := p.(*hysteria_proxy.Server); ok {
++		ctx = hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())
++	}
++	return ctx
++}
+diff --git a/app/proxyman/inbound/hysteria_disabled.go b/app/proxyman/inbound/hysteria_disabled.go
+new file mode 100644
+index 0000000..4aca913
+--- /dev/null
++++ b/app/proxyman/inbound/hysteria_disabled.go
+@@ -0,0 +1,11 @@
++//go:build nohysteria
++
++package inbound
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/proxy"
++)
++
++func withHysteriaValidator(ctx context.Context, _ proxy.Inbound) context.Context { return ctx }
+diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
+index 3101517..5652c7c 100644
+--- a/app/proxyman/inbound/worker.go
++++ b/app/proxyman/inbound/worker.go
+@@ -18,9 +18,7 @@ import (
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/features/stats"
+ 	"github.com/xtls/xray-core/proxy"
+-	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
+ 	"github.com/xtls/xray-core/transport/internet"
+-	"github.com/xtls/xray-core/transport/internet/hysteria"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"github.com/xtls/xray-core/transport/internet/tcp"
+ 	"github.com/xtls/xray-core/transport/internet/udp"
+@@ -134,9 +132,7 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
+ func (w *tcpWorker) Start() error {
+ 	ctx := context.Background()
+ 
+-	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
+-		ctx = hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())
+-	}
++	ctx = withHysteriaValidator(ctx, w.proxy)
+ 
+ 	hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
+ 		go w.callback(conn)
+diff --git a/app/router/lua.go b/app/router/lua.go
+index fd808f7..0894683 100644
+--- a/app/router/lua.go
++++ b/app/router/lua.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package router
+ 
+ import (
+diff --git a/app/router/lua_benchmark_test.go b/app/router/lua_benchmark_test.go
+index a1424ce..5ab1f05 100644
+--- a/app/router/lua_benchmark_test.go
++++ b/app/router/lua_benchmark_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package router
+ 
+ import (
+diff --git a/app/router/lua_test.go b/app/router/lua_test.go
+index bf71e56..f87875a 100644
+--- a/app/router/lua_test.go
++++ b/app/router/lua_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package router
+ 
+ import (
+diff --git a/app/router/script.go b/app/router/script.go
+index e2659cb..7429f65 100644
+--- a/app/router/script.go
++++ b/app/router/script.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package router
+ 
+ import (
+diff --git a/app/router/script_nolua.go b/app/router/script_nolua.go
+new file mode 100644
+index 0000000..e3ccb71
+--- /dev/null
++++ b/app/router/script_nolua.go
+@@ -0,0 +1,20 @@
++//go:build nolua
++
++package router
++
++import (
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/features/routing"
++)
++
++type scriptEngine struct{}
++
++func newScriptEngine(string) (*scriptEngine, error) {
++	return nil, errors.New("routing scripts are not supported in this build (nolua)")
++}
++
++func (*scriptEngine) start(*Router) error { return nil }
++func (*scriptEngine) close()              {}
++func (*scriptEngine) pickRoute(routing.Context) (routing.Route, error) {
++	return nil, errors.New("routing scripts are not supported in this build (nolua)")
++}
+diff --git a/app/router/script_test.go b/app/router/script_test.go
+index 6d68b5e..6c9cd5a 100644
+--- a/app/router/script_test.go
++++ b/app/router/script_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package router
+ 
+ import (
+diff --git a/common/geodata/domain_matcher.go b/common/geodata/domain_matcher.go
+index e7227f5..3b5f467 100644
+--- a/common/geodata/domain_matcher.go
++++ b/common/geodata/domain_matcher.go
+@@ -2,7 +2,6 @@ package geodata
+ 
+ import (
+ 	"context"
+-	"runtime"
+ 	"strings"
+ 	"sync"
+ 
+@@ -210,12 +209,3 @@ func parseDomain(d *Domain) (strmatcher.Matcher, error) {
+ 		return nil, errors.New("unknown domain type: ", d.Type)
+ 	}
+ }
+-
+-func newDomainMatcherFactory() DomainMatcherFactory {
+-	switch runtime.GOOS {
+-	case "ios", "android":
+-		return &CompactMphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
+-	default:
+-		return &MphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
+-	}
+-}
+diff --git a/common/geodata/domain_matcher_default.go b/common/geodata/domain_matcher_default.go
+new file mode 100644
+index 0000000..fcb1460
+--- /dev/null
++++ b/common/geodata/domain_matcher_default.go
+@@ -0,0 +1,19 @@
++//go:build !lite
++
++package geodata
++
++import (
++	"runtime"
++
++	"github.com/xtls/xray-core/common/geodata/strmatcher"
++	"github.com/xtls/xray-core/common/utils"
++)
++
++func newDomainMatcherFactory() DomainMatcherFactory {
++	switch runtime.GOOS {
++	case "ios", "android":
++		return &CompactMphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
++	default:
++		return &MphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
++	}
++}
+diff --git a/common/geodata/domain_matcher_lite.go b/common/geodata/domain_matcher_lite.go
+new file mode 100644
+index 0000000..0af27cf
+--- /dev/null
++++ b/common/geodata/domain_matcher_lite.go
+@@ -0,0 +1,13 @@
++//go:build lite
++
++package geodata
++
++import (
++	"github.com/xtls/xray-core/common/geodata/strmatcher"
++	"github.com/xtls/xray-core/common/utils"
++)
++
++// Upstream enables CompactMph only on ios/android; routers on linux need it too.
++func newDomainMatcherFactory() DomainMatcherFactory {
++	return &CompactMphDomainMatcherFactory{shared: utils.NewWeakCacheMap[string, strmatcher.MphValueMatcher]()}
++}
+diff --git a/common/geodata/lua.go b/common/geodata/lua.go
+index e144aa4..64f5c10 100644
+--- a/common/geodata/lua.go
++++ b/common/geodata/lua.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package geodata
+ 
+ import (
+diff --git a/common/geodata/lua_test.go b/common/geodata/lua_test.go
+index fafc49c..8f3a8a5 100644
+--- a/common/geodata/lua_test.go
++++ b/common/geodata/lua_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package geodata
+ 
+ import (
+diff --git a/common/log/lua.go b/common/log/lua.go
+index 99db47b..f1a8da5 100644
+--- a/common/log/lua.go
++++ b/common/log/lua.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package log
+ 
+ import (
+diff --git a/common/log/lua_test.go b/common/log/lua_test.go
+index 759bae5..3844c7a 100644
+--- a/common/log/lua_test.go
++++ b/common/log/lua_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package log
+ 
+ import (
+diff --git a/go.mod b/go.mod
+index 3e9d64d..a79d411 100644
+--- a/go.mod
++++ b/go.mod
+@@ -41,6 +41,7 @@ require (
+ )
+ 
+ require (
++	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116 // indirect
+ 	github.com/google/gopacket v1.1.19 // indirect
+ 	github.com/huin/goupnp v1.2.0 // indirect
+ 	github.com/jackpal/go-nat-pmp v1.0.2 // indirect
+diff --git a/go.sum b/go.sum
+index 9903b28..f20aca1 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,3 +1,5 @@
++github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116 h1:/LZYudfChLgd1qmfKR9gaNg1z4xBW9hyS+Ij0MJNVzo=
++github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116/go.mod h1:YoPc6qcOZqD7TXZ1xpedD8Sx3aSKsxN05ZqEFmXDNHk=
+ github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c h1:cxK8qTA0YCsj68A7zLYDCfPgMTOyt3ePkHh+oXEmYU0=
+ github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c/go.mod h1:J7UZVOMF2M1LiE3iiUZWPuy8YCPAcLJOwVURrfJCvc0=
+ github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
+@@ -15,6 +17,7 @@ github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek
+ github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
+ github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
+ github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
++github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
+ github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
+ github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
+ github.com/google/gopacket v1.1.19 h1:ves8RnFZPGiFnTS0uPQStjwru6uO6h+nlr9j6fL7kF8=
+diff --git a/infra/conf/wireguard.go b/infra/conf/wireguard.go
+index f489d38..91f4018 100644
+--- a/infra/conf/wireguard.go
++++ b/infra/conf/wireguard.go
+@@ -3,6 +3,7 @@ package conf
+ import (
+ 	"encoding/base64"
+ 	"encoding/hex"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -66,6 +67,8 @@ type WireGuardConfig struct {
+ 	MTU         int32                  `json:"mtu"`
+ 	Reserved    []byte                 `json:"reserved"`
+ 	DNS         []string               `json:"remoteDNS"`
++	// AmneziaWG params, e.g. {"jc": 4, "jmin": 40, "s1": 15, "h1": "1-100", "i1": "<b 0x...>"}
++	Amnezia map[string]interface{} `json:"amnezia"`
+ }
+ 
+ func (c *WireGuardConfig) Build() (proto.Message, error) {
+@@ -128,6 +131,26 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
+ 	config.NoKernelTun = c.NoKernelTun
+ 	config.DNS = c.DNS
+ 
++	if len(c.Amnezia) > 0 {
++		keys := make([]string, 0, len(c.Amnezia))
++		for k := range c.Amnezia {
++			keys = append(keys, k)
++		}
++		sort.Strings(keys)
++		var b strings.Builder
++		for _, k := range keys {
++			switch v := c.Amnezia[k].(type) {
++			case string:
++				b.WriteString(k + "=" + v + "\n")
++			case float64:
++				b.WriteString(k + "=" + strconv.FormatFloat(v, 'f', -1, 64) + "\n")
++			default:
++				return nil, errors.New("amnezia: ", k, " must be a string or number")
++			}
++		}
++		config.Amnezia = b.String()
++	}
++
+ 	return config, nil
+ }
+ 
+diff --git a/proxy/masque/client.go b/proxy/masque/client.go
+index 4987948..89c2d16 100644
+--- a/proxy/masque/client.go
++++ b/proxy/masque/client.go
+@@ -9,7 +9,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+diff --git a/proxy/masque/server.go b/proxy/masque/server.go
+index db8660d..c4a8365 100644
+--- a/proxy/masque/server.go
++++ b/proxy/masque/server.go
+@@ -10,7 +10,7 @@ import (
+ 	"slices"
+ 	"sync"
+ 
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+diff --git a/proxy/masque/server_test.go b/proxy/masque/server_test.go
+index e10b684..eaaf1f0 100644
+--- a/proxy/masque/server_test.go
++++ b/proxy/masque/server_test.go
+@@ -18,7 +18,7 @@ import (
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport"
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ )
+ 
+ type fakeTunnelConn struct {
+diff --git a/proxy/tun/tun_default.go b/proxy/tun/tun_default.go
+index ea5f240..9435207 100644
+--- a/proxy/tun/tun_default.go
++++ b/proxy/tun/tun_default.go
+@@ -1,4 +1,4 @@
+-//go:build !linux && !windows && !android && !darwin && !freebsd
++//go:build (!linux && !windows && !android && !darwin && !freebsd) || (linux && !android && notun)
+ 
+ package tun
+ 
+diff --git a/proxy/tun/tun_linux.go b/proxy/tun/tun_linux.go
+index 970cb4c..71861f2 100644
+--- a/proxy/tun/tun_linux.go
++++ b/proxy/tun/tun_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !notun
+ 
+ package tun
+ 
+diff --git a/proxy/tun/tun_linux_dns_route_test.go b/proxy/tun/tun_linux_dns_route_test.go
+index 179d489..7393ef8 100644
+--- a/proxy/tun/tun_linux_dns_route_test.go
++++ b/proxy/tun/tun_linux_dns_route_test.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !notun
+ 
+ package tun
+ 
+diff --git a/proxy/tun/tun_linux_dns_test.go b/proxy/tun/tun_linux_dns_test.go
+index d1c2fdf..e7cbcb5 100644
+--- a/proxy/tun/tun_linux_dns_test.go
++++ b/proxy/tun/tun_linux_dns_test.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !notun
+ 
+ package tun
+ 
+diff --git a/proxy/tun/tun_system_dns.go b/proxy/tun/tun_system_dns.go
+index f0d1c59..8508c67 100644
+--- a/proxy/tun/tun_system_dns.go
++++ b/proxy/tun/tun_system_dns.go
+@@ -1,4 +1,4 @@
+-//go:build (linux && !android) || freebsd
++//go:build (linux && !android && !notun) || freebsd
+ 
+ package tun
+ 
+diff --git a/proxy/wireguard/amnezia.go b/proxy/wireguard/amnezia.go
+new file mode 100644
+index 0000000..20d1602
+--- /dev/null
++++ b/proxy/wireguard/amnezia.go
+@@ -0,0 +1,42 @@
++package wireguard
++
++import (
++	"strings"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// Keys that belong to plain WireGuard (device or peer section). The amnezia
++// field may only carry device-level obfuscation keys, so these are refused:
++// a stray public_key would start a peer section in the middle of the config.
++var wgCoreKeys = map[string]bool{
++	"private_key": true, "listen_port": true, "fwmark": true, "replace_peers": true,
++	"public_key": true, "update_only": true, "remove": true, "preshared_key": true,
++	"endpoint": true, "persistent_keepalive_interval": true,
++	"replace_allowed_ips": true, "allowed_ip": true, "protocol_version": true,
++}
++
++// amneziaIPC turns DeviceConfig.Amnezia into UAPI lines placed right after
++// private_key. Lines are "key=value"; blank lines are skipped.
++func amneziaIPC(s string) (string, error) {
++	if s == "" {
++		return "", nil
++	}
++	var b strings.Builder
++	for _, line := range strings.Split(strings.ReplaceAll(s, "\r", ""), "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" {
++			continue
++		}
++		key, _, ok := strings.Cut(line, "=")
++		if !ok || key == "" {
++			return "", errors.New("amnezia: bad line ", line)
++		}
++		if wgCoreKeys[key] {
++			return "", errors.New("amnezia: key not allowed here: ", key)
++		}
++		b.WriteString(line)
++		b.WriteByte('\n')
++	}
++	return b.String(), nil
++}
+diff --git a/proxy/wireguard/bind.go b/proxy/wireguard/bind.go
+index b9415ab..e8c1f32 100644
+--- a/proxy/wireguard/bind.go
++++ b/proxy/wireguard/bind.go
+@@ -12,7 +12,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+-	"golang.zx2c4.com/wireguard/conn"
++	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+ )
+ 
+ type bind struct {
+diff --git a/proxy/wireguard/client.go b/proxy/wireguard/client.go
+index a207c71..0499d1f 100644
+--- a/proxy/wireguard/client.go
++++ b/proxy/wireguard/client.go
+@@ -10,7 +10,7 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+@@ -28,7 +28,7 @@ import (
+ 	"github.com/xtls/xray-core/features/stats"
+ 	"github.com/xtls/xray-core/transport"
+ 	"github.com/xtls/xray-core/transport/internet"
+-	"golang.zx2c4.com/wireguard/device"
++	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+ )
+ 
+ type Handler struct {
+@@ -179,6 +179,11 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
+ 	bind.reserved = conf.Reserved
+ 	var cfg strings.Builder
+ 	cfg.WriteString("private_key=" + conf.SecretKey + "\n")
++	awg, err := amneziaIPC(conf.Amnezia)
++	if err != nil {
++		return nil, err
++	}
++	cfg.WriteString(awg)
+ 	for _, peer := range conf.Peers {
+ 		cfg.WriteString("public_key=" + peer.PublicKey + "\n")
+ 		if peer.PreSharedKey != "" {
+diff --git a/proxy/wireguard/config.pb.go b/proxy/wireguard/config.pb.go
+index 56efdf5..3736911 100644
+--- a/proxy/wireguard/config.pb.go
++++ b/proxy/wireguard/config.pb.go
+@@ -1,7 +1,7 @@
+ // Code generated by protoc-gen-go. DO NOT EDIT.
+ // versions:
+ // 	protoc-gen-go v1.36.12
+-// 	protoc        (unknown)
++// 	protoc        v3.21.12
+ // source: proxy/wireguard/config.proto
+ 
+ package wireguard
+@@ -99,16 +99,19 @@ func (x *PeerConfig) GetAllowedIps() []string {
+ }
+ 
+ type DeviceConfig struct {
+-	state         protoimpl.MessageState `protogen:"open.v1"`
+-	SecretKey     string                 `protobuf:"bytes,1,opt,name=secret_key,json=secretKey,proto3" json:"secret_key,omitempty"`
+-	Endpoint      []string               `protobuf:"bytes,2,rep,name=endpoint,proto3" json:"endpoint,omitempty"`
+-	Peers         []*PeerConfig          `protobuf:"bytes,3,rep,name=peers,proto3" json:"peers,omitempty"`
+-	Users         []*protocol.User       `protobuf:"bytes,5,rep,name=users,proto3" json:"users,omitempty"`
+-	Mtu           int32                  `protobuf:"varint,4,opt,name=mtu,proto3" json:"mtu,omitempty"`
+-	Reserved      []byte                 `protobuf:"bytes,6,opt,name=reserved,proto3" json:"reserved,omitempty"`
+-	IsClient      bool                   `protobuf:"varint,8,opt,name=is_client,json=isClient,proto3" json:"is_client,omitempty"`
+-	NoKernelTun   bool                   `protobuf:"varint,9,opt,name=no_kernel_tun,json=noKernelTun,proto3" json:"no_kernel_tun,omitempty"`
+-	DNS           []string               `protobuf:"bytes,10,rep,name=DNS,proto3" json:"DNS,omitempty"`
++	state       protoimpl.MessageState `protogen:"open.v1"`
++	SecretKey   string                 `protobuf:"bytes,1,opt,name=secret_key,json=secretKey,proto3" json:"secret_key,omitempty"`
++	Endpoint    []string               `protobuf:"bytes,2,rep,name=endpoint,proto3" json:"endpoint,omitempty"`
++	Peers       []*PeerConfig          `protobuf:"bytes,3,rep,name=peers,proto3" json:"peers,omitempty"`
++	Users       []*protocol.User       `protobuf:"bytes,5,rep,name=users,proto3" json:"users,omitempty"`
++	Mtu         int32                  `protobuf:"varint,4,opt,name=mtu,proto3" json:"mtu,omitempty"`
++	Reserved    []byte                 `protobuf:"bytes,6,opt,name=reserved,proto3" json:"reserved,omitempty"`
++	IsClient    bool                   `protobuf:"varint,8,opt,name=is_client,json=isClient,proto3" json:"is_client,omitempty"`
++	NoKernelTun bool                   `protobuf:"varint,9,opt,name=no_kernel_tun,json=noKernelTun,proto3" json:"no_kernel_tun,omitempty"`
++	DNS         []string               `protobuf:"bytes,10,rep,name=DNS,proto3" json:"DNS,omitempty"`
++	// AmneziaWG obfuscation as raw UAPI lines (jc=4, jmin=40, ... one per line).
++	// Empty means plain WireGuard.
++	Amnezia       string `protobuf:"bytes,11,opt,name=amnezia,proto3" json:"amnezia,omitempty"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+ }
+@@ -206,6 +209,13 @@ func (x *DeviceConfig) GetDNS() []string {
+ 	return nil
+ }
+ 
++func (x *DeviceConfig) GetAmnezia() string {
++	if x != nil {
++		return x.Amnezia
++	}
++	return ""
++}
++
+ var File_proxy_wireguard_config_proto protoreflect.FileDescriptor
+ 
+ const file_proxy_wireguard_config_proto_rawDesc = "" +
+@@ -220,7 +230,7 @@ const file_proxy_wireguard_config_proto_rawDesc = "" +
+ 	"\n" +
+ 	"keep_alive\x18\x04 \x01(\tR\tkeepAlive\x12\x1f\n" +
+ 	"\vallowed_ips\x18\x05 \x03(\tR\n" +
+-	"allowedIps\"\xb4\x02\n" +
++	"allowedIps\"\xce\x02\n" +
+ 	"\fDeviceConfig\x12\x1d\n" +
+ 	"\n" +
+ 	"secret_key\x18\x01 \x01(\tR\tsecretKey\x12\x1a\n" +
+@@ -232,7 +242,8 @@ const file_proxy_wireguard_config_proto_rawDesc = "" +
+ 	"\tis_client\x18\b \x01(\bR\bisClient\x12\"\n" +
+ 	"\rno_kernel_tun\x18\t \x01(\bR\vnoKernelTun\x12\x10\n" +
+ 	"\x03DNS\x18\n" +
+-	" \x03(\tR\x03DNSB^\n" +
++	" \x03(\tR\x03DNS\x12\x18\n" +
++	"\aamnezia\x18\v \x01(\tR\aamneziaB^\n" +
+ 	"\x18com.xray.proxy.wireguardP\x01Z)github.com/xtls/xray-core/proxy/wireguard\xaa\x02\x14Xray.Proxy.WireGuardb\x06proto3"
+ 
+ var (
+diff --git a/proxy/wireguard/config.proto b/proxy/wireguard/config.proto
+index 7aec161..132a362 100644
+--- a/proxy/wireguard/config.proto
++++ b/proxy/wireguard/config.proto
+@@ -27,4 +27,8 @@ message DeviceConfig {
+   bool is_client = 8;
+   bool no_kernel_tun = 9;
+   repeated string DNS = 10;
++
++  // AmneziaWG obfuscation as raw UAPI lines (jc=4, jmin=40, ... one per line).
++  // Empty means plain WireGuard.
++  string amnezia = 11;
+ }
+\ No newline at end of file
+diff --git a/proxy/wireguard/netstack.go b/proxy/wireguard/netstack.go
+index b2b0f4e..a66295f 100644
+--- a/proxy/wireguard/netstack.go
++++ b/proxy/wireguard/netstack.go
+@@ -23,7 +23,7 @@ import (
+ 	"github.com/xtls/xray-core/common/buf"
+ 	xnet "github.com/xtls/xray-core/common/net"
+ 	xtun "github.com/xtls/xray-core/proxy/tun"
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ 
+ 	"golang.org/x/net/dns/dnsmessage"
+ )
+diff --git a/proxy/wireguard/netstack_test.go b/proxy/wireguard/netstack_test.go
+index d64c38d..77fa2af 100644
+--- a/proxy/wireguard/netstack_test.go
++++ b/proxy/wireguard/netstack_test.go
+@@ -15,7 +15,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common/net"
+ 	"golang.org/x/net/dns/dnsmessage"
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ )
+ 
+ type closeHandler struct{}
+diff --git a/proxy/wireguard/server.go b/proxy/wireguard/server.go
+index 0e7ff86..f200959 100644
+--- a/proxy/wireguard/server.go
++++ b/proxy/wireguard/server.go
+@@ -26,8 +26,8 @@ import (
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"golang.org/x/crypto/curve25519"
+-	"golang.zx2c4.com/wireguard/device"
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/device"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ )
+ 
+ type Server struct {
+@@ -295,6 +295,11 @@ func (s *Server) Start() error {
+ 	dev := device.NewDevice(s.tun, bind, logger)
+ 	var cfg strings.Builder
+ 	cfg.WriteString("private_key=" + s.conf.SecretKey + "\n")
++	awg, err := amneziaIPC(s.conf.Amnezia)
++	if err != nil {
++		return err
++	}
++	cfg.WriteString(awg)
+ 	s.users.Range(func(key, value any) bool {
+ 		peer := value.(*protocol.MemoryUser).Account.(*MemoryAccount)
+ 		cfg.WriteString("public_key=" + hex.EncodeToString(peer.Pub[:]) + "\n")
+@@ -309,7 +314,7 @@ func (s *Server) Start() error {
+ 		}
+ 		return true
+ 	})
+-	err := dev.IpcSet(cfg.String())
++	err = dev.IpcSet(cfg.String())
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/proxy/wireguard/tun_default.go b/proxy/wireguard/tun_default.go
+index edad554..30ce846 100644
+--- a/proxy/wireguard/tun_default.go
++++ b/proxy/wireguard/tun_default.go
+@@ -1,4 +1,4 @@
+-//go:build !linux
++//go:build !linux || notun
+ 
+ package wireguard
+ 
+@@ -6,7 +6,7 @@ import (
+ 	"errors"
+ 	"net/netip"
+ 
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ )
+ 
+ func createKernelTun([]netip.Addr, []netip.Addr, int) (tdev tun.Device, tnet *Net, err error) {
+diff --git a/proxy/wireguard/tun_linux.go b/proxy/wireguard/tun_linux.go
+index 4b95e79..48d8811 100644
+--- a/proxy/wireguard/tun_linux.go
++++ b/proxy/wireguard/tun_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux
++//go:build linux && !notun
+ 
+ package wireguard
+ 
+@@ -17,7 +17,7 @@ import (
+ 	"github.com/vishvananda/netlink"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	xnet "github.com/xtls/xray-core/common/net"
+-	"golang.zx2c4.com/wireguard/tun"
++	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+ )
+ 
+ var tableIndex atomic.Uint32
+diff --git a/transport/internet/browser_dialer/dialer.go b/transport/internet/browser_dialer/dialer.go
+index ee38280..0f6e53e 100644
+--- a/transport/internet/browser_dialer/dialer.go
++++ b/transport/internet/browser_dialer/dialer.go
+@@ -1,3 +1,5 @@
++//go:build !nobrowserdialer
++
+ package browser_dialer
+ 
+ import (
+diff --git a/transport/internet/browser_dialer/dialer_disabled.go b/transport/internet/browser_dialer/dialer_disabled.go
+new file mode 100644
+index 0000000..250b593
+--- /dev/null
++++ b/transport/internet/browser_dialer/dialer_disabled.go
+@@ -0,0 +1,24 @@
++//go:build nobrowserdialer
++
++// Stub used when the browser dialer is compiled out. HasBrowserDialer is a
++// constant false, so callers' browser branches are removed at compile time.
++package browser_dialer
++
++import (
++	"net/http"
++
++	"github.com/gorilla/websocket"
++	"github.com/xtls/xray-core/common/errors"
++)
++
++var errDisabled = errors.New("browser dialer is not supported in this build")
++
++func HasBrowserDialer() bool { return false }
++
++func DialWS(string, []byte) (*websocket.Conn, error) { return nil, errDisabled }
++
++func DialGet(string, http.Header, []*http.Cookie) (*websocket.Conn, error) {
++	return nil, errDisabled
++}
++
++func DialPacket(string, string, http.Header, []*http.Cookie, []byte) error { return errDisabled }
+diff --git a/transport/internet/finalmask/noise/lua.go b/transport/internet/finalmask/noise/lua.go
+index 14d76f4..94ed83b 100644
+--- a/transport/internet/finalmask/noise/lua.go
++++ b/transport/internet/finalmask/noise/lua.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package noise
+ 
+ import (
+diff --git a/transport/internet/finalmask/noise/lua_benchmark_test.go b/transport/internet/finalmask/noise/lua_benchmark_test.go
+index fd8827e..5b2d374 100644
+--- a/transport/internet/finalmask/noise/lua_benchmark_test.go
++++ b/transport/internet/finalmask/noise/lua_benchmark_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package noise
+ 
+ import "testing"
+diff --git a/transport/internet/finalmask/noise/script.go b/transport/internet/finalmask/noise/script.go
+index 0e5512e..d2fe085 100644
+--- a/transport/internet/finalmask/noise/script.go
++++ b/transport/internet/finalmask/noise/script.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package noise
+ 
+ import (
+diff --git a/transport/internet/finalmask/noise/script_nolua.go b/transport/internet/finalmask/noise/script_nolua.go
+new file mode 100644
+index 0000000..3d2b198
+--- /dev/null
++++ b/transport/internet/finalmask/noise/script_nolua.go
+@@ -0,0 +1,24 @@
++//go:build nolua
++
++package noise
++
++import (
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++type scriptEngine struct{}
++
++type scriptPacket struct {
++	packet []byte
++	delay  time.Duration
++}
++
++func (c *Config) engine() (*scriptEngine, error) {
++	return nil, errors.New("noise scripts are not supported in this build (nolua)")
++}
++
++func (*scriptEngine) packets(string, []scriptPacket) ([]scriptPacket, error) {
++	return nil, errors.New("noise scripts are not supported in this build (nolua)")
++}
+diff --git a/transport/internet/finalmask/noise/script_test.go b/transport/internet/finalmask/noise/script_test.go
+index 56d6d96..9b07826 100644
+--- a/transport/internet/finalmask/noise/script_test.go
++++ b/transport/internet/finalmask/noise/script_test.go
+@@ -1,3 +1,5 @@
++//go:build !nolua
++
+ package noise
+ 
+ import (
+diff --git a/transport/internet/splithttp/browser_client.go b/transport/internet/splithttp/browser_client.go
+index a70447f..5f3ca8e 100644
+--- a/transport/internet/splithttp/browser_client.go
++++ b/transport/internet/splithttp/browser_client.go
+@@ -1,3 +1,5 @@
++//go:build !nobrowserdialer
++
+ package splithttp
+ 
+ import (
+diff --git a/transport/internet/splithttp/browser_client_disabled.go b/transport/internet/splithttp/browser_client_disabled.go
+new file mode 100644
+index 0000000..b2fc08c
+--- /dev/null
++++ b/transport/internet/splithttp/browser_client_disabled.go
+@@ -0,0 +1,10 @@
++//go:build nobrowserdialer
++
++package splithttp
++
++// BrowserDialerClient is never constructed in this build
++// (browser_dialer.HasBrowserDialer is always false).
++type BrowserDialerClient struct {
++	DialerClient
++	transportConfig *Config
++}
+diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
+index 71bd6ce..35db6aa 100644
+--- a/transport/internet/tls/config.go
++++ b/transport/internet/tls/config.go
+@@ -19,7 +19,6 @@ import (
+ 	"github.com/xtls/xray-core/common/platform/filesystem"
+ 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+ 	"github.com/xtls/xray-core/transport/internet"
+-	"golang.org/x/crypto/x509roots/fallback/bundle"
+ )
+ 
+ var globalSessionCache = tls.NewLRUClientSessionCache(128)
+@@ -312,6 +311,9 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
+ 	}
+ 
+ 	if r.VerifyPeerCertByName != nil { // RAW's Dial() may make it empty but not nil
++		if slices.Contains(r.VerifyPeerCertByName, "*") {
++			return nil
++		}
+ 		opts := x509.VerifyOptions{
+ 			Roots:         CAs,
+ 			CurrentTime:   time.Now(),
+@@ -580,21 +582,8 @@ func verifyChain(certs []*x509.Certificate, pinnedPeerCertSha256 [][]byte) (veri
+ 	return certNotFound, nil
+ }
+ 
+-var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
+-	pool := x509.NewCertPool()
+-	for r := range bundle.Roots() {
+-		cert, err := x509.ParseCertificate(r.Certificate)
+-		if err != nil {
+-			continue
+-		}
+-		if r.Constraint != nil {
+-			pool.AddCertWithConstraint(cert, r.Constraint)
+-		} else {
+-			pool.AddCert(cert)
+-		}
+-	}
+-	return pool
+-})
++// bundleCertPool lives in roots_bundle.go (embedded Mozilla roots) or
++// roots_system.go (noroots tag: system store only).
+ 
+ var systemCertPool = sync.OnceValue(func() *x509.CertPool {
+ 	pool, err := x509.SystemCertPool()
+diff --git a/transport/internet/tls/ech.go b/transport/internet/tls/ech.go
+index 171b60b..1d2bd3d 100644
+--- a/transport/internet/tls/ech.go
++++ b/transport/internet/tls/ech.go
+@@ -1,3 +1,5 @@
++//go:build !noech
++
+ package tls
+ 
+ import (
+diff --git a/transport/internet/tls/ech_disabled.go b/transport/internet/tls/ech_disabled.go
+new file mode 100644
+index 0000000..27e0cc2
+--- /dev/null
++++ b/transport/internet/tls/ech_disabled.go
+@@ -0,0 +1,18 @@
++//go:build noech
++
++package tls
++
++import (
++	"crypto/tls"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// ECH is compiled out (drops github.com/miekg/dns).
++func ApplyECH(*Config, *tls.Config) error {
++	return errors.New("ECH is not supported in this build (noech)")
++}
++
++func ConvertToGoECHKeys([]byte) ([]tls.EncryptedClientHelloKey, error) {
++	return nil, errors.New("ECH is not supported in this build (noech)")
++}
+diff --git a/transport/internet/tls/ech_test.go b/transport/internet/tls/ech_test.go
+index cf0d009..73cb3ab 100644
+--- a/transport/internet/tls/ech_test.go
++++ b/transport/internet/tls/ech_test.go
+@@ -1,3 +1,5 @@
++//go:build !noech
++
+ package tls
+ 
+ import (
+diff --git a/transport/internet/tls/roots_bundle.go b/transport/internet/tls/roots_bundle.go
+new file mode 100644
+index 0000000..e9dd1ae
+--- /dev/null
++++ b/transport/internet/tls/roots_bundle.go
+@@ -0,0 +1,26 @@
++//go:build !noroots
++
++package tls
++
++import (
++	"crypto/x509"
++	"sync"
++
++	"golang.org/x/crypto/x509roots/fallback/bundle"
++)
++
++var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
++	pool := x509.NewCertPool()
++	for r := range bundle.Roots() {
++		cert, err := x509.ParseCertificate(r.Certificate)
++		if err != nil {
++			continue
++		}
++		if r.Constraint != nil {
++			pool.AddCertWithConstraint(cert, r.Constraint)
++		} else {
++			pool.AddCert(cert)
++		}
++	}
++	return pool
++})
+diff --git a/transport/internet/tls/roots_system.go b/transport/internet/tls/roots_system.go
+new file mode 100644
+index 0000000..764455c
+--- /dev/null
++++ b/transport/internet/tls/roots_system.go
+@@ -0,0 +1,18 @@
++//go:build noroots
++
++package tls
++
++import (
++	"crypto/x509"
++	"sync"
++)
++
++// No embedded roots: the system store (/etc/ssl/certs, ca-bundle on OpenWrt)
++// is the only source of trust.
++var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
++	pool, err := x509.SystemCertPool()
++	if err != nil || pool == nil {
++		return x509.NewCertPool()
++	}
++	return pool
++})

@@ -1,0 +1,73 @@
+{
+  "log": { "loglevel": "warning" },
+  "dns": { "servers": ["1.1.1.1", "localhost"] },
+  "inbounds": [
+    { "tag": "in-raw",   "listen": "127.0.0.1", "port": 10801, "protocol": "dokodemo-door", "settings": { "address": "__IP__", "port": 8000, "network": "tcp" } },
+    { "tag": "in-xhttp", "listen": "127.0.0.1", "port": 10802, "protocol": "dokodemo-door", "settings": { "address": "__IP__", "port": 8000, "network": "tcp" } },
+    { "tag": "in-hy2",   "listen": "127.0.0.1", "port": 10803, "protocol": "dokodemo-door", "settings": { "address": "__IP__", "port": 8000, "network": "tcp" } },
+    { "tag": "in-awg",   "listen": "127.0.0.1", "port": 10804, "protocol": "dokodemo-door", "settings": { "address": "__IP__", "port": 8000, "network": "tcp" } }
+  ],
+  "outbounds": [
+    {
+      "tag": "vless-raw",
+      "protocol": "vless",
+      "settings": { "vnext": [{ "address": "127.0.0.1", "port": 4433, "users": [{ "id": "5c7bd1be-afa2-47a6-ace3-e2ba79625a39", "flow": "xtls-rprx-vision", "encryption": "none" }] }] },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": { "fingerprint": "chrome", "serverName": "www.microsoft.com", "password": "XUTebPhnG_nc1Vmr-n9qSQmBLgMxJIcBkLvGY1X1uEk", "shortId": "6ba85179e30d4fc2" }
+      }
+    },
+    {
+      "tag": "vless-xhttp",
+      "protocol": "vless",
+      "settings": { "vnext": [{ "address": "127.0.0.1", "port": 4434, "users": [{ "id": "5c7bd1be-afa2-47a6-ace3-e2ba79625a39", "encryption": "none" }] }] },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": { "path": "/x7q", "mode": "auto" },
+        "security": "reality",
+        "realitySettings": { "fingerprint": "chrome", "serverName": "www.microsoft.com", "password": "XUTebPhnG_nc1Vmr-n9qSQmBLgMxJIcBkLvGY1X1uEk", "shortId": "6ba85179e30d4fc2" }
+      }
+    },
+    {
+      "tag": "hy2",
+      "protocol": "hysteria",
+      "settings": { "version": 2, "address": "127.0.0.1", "port": 4435 },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": { "version": 2, "auth": "bench-hy2-pass" },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "hy.test",
+          "alpn": ["h3"],
+          "pinnedPeerCertSha256": "7dd17b91e40eac9c9f0088fee7b94c25e7b3a1eb853010ef6842ee86ba0cd424"
+        }
+      }
+    },
+    {
+      "tag": "awg",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "QHlTSdLIcXG5Ks9nKwymmyaAoIocIF9JS9PfaytaTW8=",
+        "address": ["10.66.0.2/32"],
+        "peers": [{ "publicKey": "F9FTEQ+TXTE6UrRMZhE9z3nLPIFIcGLaBghcdl5Fv2k=", "endpoint": "127.0.0.1:51820", "allowedIPs": ["0.0.0.0/0"] }],
+        "noKernelTun": true,
+        "amnezia": {
+          "jc": 4, "jmin": 40, "jmax": 70,
+          "s1": 52, "s2": 33, "s3": 17, "s4": 9,
+          "h1": "1206432101-1206432200", "h2": "1593729034-1593729133",
+          "h3": "1987412088-1987412187", "h4": "2105318412-2105318511",
+          "i1": "<b 0xc70000000108><r 24><t>"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "rules": [
+      { "inboundTag": ["in-raw"], "outboundTag": "vless-raw" },
+      { "inboundTag": ["in-xhttp"], "outboundTag": "vless-xhttp" },
+      { "inboundTag": ["in-hy2"], "outboundTag": "hy2" },
+      { "inboundTag": ["in-awg"], "outboundTag": "awg" }
+    ]
+  }
+}
