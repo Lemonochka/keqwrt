@@ -8,6 +8,8 @@
 var callGetOverview = rpc.declare({ object: 'luci.keqwrt', method: 'get_overview' });
 var callGetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'get_language' });
 var callSetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'set_language', params: ['language'] });
+var callGetRouterIPv6 = rpc.declare({ object: 'luci.keqwrt', method: 'get_router_ipv6' });
+var callSetRouterIPv6 = rpc.declare({ object: 'luci.keqwrt', method: 'set_router_ipv6', params: ['disabled'] });
 var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status' });
 var callToggleVpn   = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_vpn', params: ['on'] });
 var callPickServer  = rpc.declare({ object: 'luci.keqwrt', method: 'pick_server', params: ['id'] });
@@ -496,7 +498,7 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
-		return Promise.all([callGetOverview(), L.resolveDefault(callGetLanguage(), {})]);
+		return Promise.all([callGetOverview(), L.resolveDefault(callGetLanguage(), {}), L.resolveDefault(callGetRouterIPv6(), {})]);
 	},
 
 	render: function(data) {
@@ -555,6 +557,7 @@ return view.extend({
 			ruleQuery: '',
 			ruleOut: 'proxy',
 			ruleHint: null,
+			routerIPv6Off: !!(data[2] && data[2].disabled),
 			connFilter: '',
 			conns: [],
 			logsText: null,
@@ -982,7 +985,12 @@ return view.extend({
 					'</div>' +
 					'<div class="keq-row">' +
 						'<span>' + tr('Route IPv6') + '</span>' +
-						'<button type="button" data-act="set-bool" data-key="ipv6" data-val="' + (!st.ipv6) + '" class="keq-switch ' + (st.ipv6 ? 'on' : '') + '"></button>' +
+						'<button type="button" data-act="set-bool" data-key="ipv6" data-val="' + (!st.ipv6) + '" class="keq-switch ' + (st.ipv6 && !vm.routerIPv6Off ? 'on' : '') + '"' + (vm.routerIPv6Off ? ' disabled' : '') + '></button>' +
+					'</div>' +
+					'<div class="keq-row">' +
+						'<div><div>' + tr('Disable IPv6 on the router') + '</div>' +
+							'<small style="color:var(--muted)">' + tr(vm.routerIPv6Off ? 'The network reconnects when IPv6 is restored.' : 'Use IPv4 to access LuCI before disabling IPv6.') + '</small></div>' +
+						'<button type="button" role="switch" aria-label="' + esc(tr('Disable IPv6 on the router')) + '" aria-checked="' + vm.routerIPv6Off + '" data-act="router-ipv6" class="keq-switch ' + (vm.routerIPv6Off ? 'on' : '') + '"></button>' +
 					'</div>' +
 				'</div>' +
 			'</section>' +
@@ -1316,6 +1324,13 @@ return view.extend({
 					k === 'killswitch' ? b : st2.killswitch,
 					k === 'ipv6' ? b : st2.ipv6
 				));
+				return;
+			}
+			if (act === 'router-ipv6') {
+				runRpc(callSetRouterIPv6(!vm.routerIPv6Off).then(function(res) {
+					if (res && res.ok) vm.routerIPv6Off = res.disabled;
+					return res;
+				}));
 				return;
 			}
 			if (act === 'refresh-logs') {

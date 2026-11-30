@@ -15,6 +15,7 @@ import (
 
 const (
 	DefaultStatePath  = "/etc/keqwrt/state.json"
+	routerIPv6OffPath = "/etc/keqwrt/ipv6_disabled"
 	DefaultListsDir   = "/etc/keqwrt/lists"
 	DefaultRunDir     = "/var/run/keqwrt"
 	DefaultControlSck = "/var/run/keqwrt/ctl.sock"
@@ -41,6 +42,12 @@ type State struct {
 	Rules      []UserRule        `json:"rules,omitempty"`
 	Subs       []Subscription    `json:"subs"`
 	DevModes   map[string]string `json:"devModes"` // key: MAC (lower) or IP -> proxy | direct
+
+	routerIPv6Off bool
+}
+
+func (s *State) routeIPv6() bool {
+	return s.IPv6 && !s.routerIPv6Off
 }
 
 type RouteEntry struct {
@@ -180,16 +187,20 @@ func LoadState(path string) (*State, error) {
 	if path == "" {
 		path = DefaultStatePath
 	}
+	_, ipv6Err := os.Stat(routerIPv6OffPath)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return DefaultState(), nil
+			st := DefaultState()
+			st.routerIPv6Off = ipv6Err == nil
+			return st, nil
 		}
 		return nil, err
 	}
 	st := &State{
-		HijackDns:  true,
-		Killswitch: true,
+		HijackDns:     true,
+		Killswitch:    true,
+		routerIPv6Off: ipv6Err == nil,
 	}
 	if err := json.Unmarshal(b, st); err != nil {
 		return nil, err

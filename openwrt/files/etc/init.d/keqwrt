@@ -114,6 +114,7 @@ EOF
 
 start_service() {
 	mkdir -p "$RUN_DIR" /etc/keqwrt "$LISTS_DIR"
+	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
 	mount_core || return 1
 
 	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
@@ -189,6 +190,7 @@ stop_service() {
 
 reload_service() {
 	mkdir -p "$RUN_DIR"
+	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
 	mount_core || return 1
 	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
 	if [ "${VPN_ON:-0}" != "1" ]; then

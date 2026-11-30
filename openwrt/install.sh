@@ -127,6 +127,7 @@ fi
 [ "$ARCHIVE" != "$TMP_TAR" ] || rm -f "$TMP_TAR"
 
 chmod 0755 /etc/init.d/keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/rpcd/luci.keqwrt
+[ ! -f /usr/libexec/keqwrt/ipv6.sh ] || chmod 0755 /usr/libexec/keqwrt/ipv6.sh
 [ -x /etc/uci-defaults/99-keqwrt ] && /etc/uci-defaults/99-keqwrt && rm -f /etc/uci-defaults/99-keqwrt
 /etc/init.d/keqwrt enable >/dev/null 2>&1 || true
 /etc/init.d/rpcd restart >/dev/null 2>&1 || true

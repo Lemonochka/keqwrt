@@ -104,7 +104,8 @@ func RunCLI(args []string) int {
 		fmt.Printf("VPN_ON=%d\n", bool01(st.VpnOn))
 		fmt.Printf("HIJACK_DNS=%d\n", bool01(st.HijackDns))
 		fmt.Printf("KILLSWITCH=%d\n", bool01(st.Killswitch))
-		fmt.Printf("IPV6=%d\n", bool01(st.IPv6))
+		fmt.Printf("IPV6=%d\n", bool01(st.routeIPv6()))
+		fmt.Printf("IPV6_DISABLED=%d\n", bool01(st.routerIPv6Off))
 		fmt.Printf("TPROXY_PORT=%d\n", TProxyPort)
 		fmt.Printf("DEV_PROXY_PORT=%d\n", DevProxyPort)
 		fmt.Printf("DNS_PORT=%d\n", DNSListenPort)
@@ -196,7 +197,7 @@ func RunBatchedPingJob(statePath, sockPath, subID string, onStep func()) map[str
 		return nil
 	}
 	all := make(map[string]PingOutcome, len(targets))
-	PingServersBatched(targets, st.IPv6, DefaultPingTimeout, func(part map[string]PingOutcome) {
+	PingServersBatched(targets, st.routeIPv6(), DefaultPingTimeout, func(part map[string]PingOutcome) {
 		for k, v := range part {
 			all[k] = v
 		}

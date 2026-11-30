@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	appdns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/core"
 	"google.golang.org/protobuf/proto"
@@ -158,16 +159,37 @@ func TestDNSHasIPv4AndIPv6Inbounds(t *testing.T) {
 		UUID: "5c7bd1be-afa2-47a6-ace3-e2ba79625a39", Encryption: "none",
 	}}
 	st.ServerID = "only"
-	cfg, err := BuildCoreConfig(st, CompileOptions{ListsDir: t.TempDir(), UseRedirect: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := make(map[string]bool)
-	for _, inbound := range cfg.Inbound {
-		found[inbound.Tag] = true
-	}
-	if !found["in-dns"] || !found["in-dns6"] {
-		t.Fatalf("DNS inbounds are incomplete: %v", found)
+	for _, tc := range []struct {
+		name             string
+		routed, disabled bool
+	}{
+		{"IPv6 DNS remains available with IPv4-only routing", false, false},
+		{"router-wide switch overrides IPv6 routing", true, true},
+		{"restoring IPv6 reuses the routing preference", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st.IPv6, st.routerIPv6Off = tc.routed, tc.disabled
+			lists := t.TempDir()
+			cfg, err := BuildCoreConfig(st, CompileOptions{ListsDir: lists, UseRedirect: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := make(map[string]bool)
+			for _, inbound := range cfg.Inbound {
+				found[inbound.Tag] = true
+			}
+			if !found["in-dns"] || found["in-dns6"] == tc.disabled {
+				t.Fatalf("unexpected DNS inbounds: %v", found)
+			}
+			dns, _ := buildDNSAndRoutingInputs(st, st.ActiveServer(), lists)
+			want := appdns.QueryStrategy_USE_IP4
+			if tc.routed && !tc.disabled {
+				want = appdns.QueryStrategy_USE_IP
+			}
+			if dns.QueryStrategy != want || st.IPv6 != tc.routed {
+				t.Fatalf("unexpected DNS strategy or altered routing preference: %v, %v", dns.QueryStrategy, st.IPv6)
+			}
+		})
 	}
 }
 

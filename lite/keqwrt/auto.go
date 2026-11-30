@@ -198,7 +198,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 		return
 	}
 
-	outcomes := PingServersProxy(probeList, st.IPv6, wdPingTimeout)
+	outcomes := PingServersProxy(probeList, st.routeIPv6(), wdPingTimeout)
 	outcomeByID := make(map[string]PingOutcome, len(probeList))
 	for i := range probeList {
 		outcomeByID[probeList[i].ID] = outcomes[i]
@@ -226,7 +226,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 			return
 		}
 		if updatedSrv := w.persistOutcomes(outcomeByID, bestHome.ID, "", true); updatedSrv != nil {
-			if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
+			if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 				w.recordSwitch(now)
 				w.syncRuntimeConfigFile()
 				go releaseIdleMemory()
@@ -239,7 +239,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 	// 3. Entire AutoSubID failed -> distinguish WAN outage vs dead subscription using control servers.
 	controls := pickControlServers(st, st.AutoSubID, wdMaxControls)
 	if len(controls) > 0 {
-		ctrlOut := PingServersProxy(controls, st.IPv6, wdPingTimeout)
+		ctrlOut := PingServersProxy(controls, st.routeIPv6(), wdPingTimeout)
 		ctrlMap := make(map[string]PingOutcome, len(controls))
 		var bestCtrl *ServerNode
 		for i := range controls {
@@ -266,7 +266,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 				outcomeByID[k] = v
 			}
 			if updatedSrv := w.persistOutcomes(outcomeByID, bestCtrl.ID, st.AutoSubID, true); updatedSrv != nil {
-				if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
+				if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 					w.recordSwitch(now)
 					w.syncRuntimeConfigFile()
 					go releaseIdleMemory()
@@ -297,7 +297,7 @@ func (w *autoWatchdog) tryReturnHome(now time.Time) {
 		return
 	}
 	cands := buildWatchdogCandidates(nil, homeSub.Servers, 4)
-	outcomes := PingServersProxy(cands, st.IPv6, wdPingTimeout)
+	outcomes := PingServersProxy(cands, st.routeIPv6(), wdPingTimeout)
 	outcomeByID := make(map[string]PingOutcome, len(cands))
 	for i := range cands {
 		outcomeByID[cands[i].ID] = outcomes[i]
@@ -309,7 +309,7 @@ func (w *autoWatchdog) tryReturnHome(now time.Time) {
 	}
 	w.homeMisses = 0
 	if updatedSrv := w.persistOutcomes(outcomeByID, bestHome.ID, "", true); updatedSrv != nil {
-		if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.IPv6); err == nil {
+		if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 			w.recordSwitch(now)
 			w.syncRuntimeConfigFile()
 			go releaseIdleMemory()

@@ -38,6 +38,8 @@ jobs:
                     openwrt/files/etc/init.d/keqwrt \
                     openwrt/files/etc/uci-defaults/99-keqwrt \
                     openwrt/files/usr/libexec/keqwrt/firewall.sh \
+                    openwrt/files/usr/libexec/keqwrt/ipv6.sh \
+                    openwrt/files/etc/hotplug.d/iface/99-keqwrt-ipv6.sh \
                     openwrt/files/usr/libexec/rpcd/luci.keqwrt \
                     lite/openwrt/xray-lite.init; do
             sh -n "$sf"

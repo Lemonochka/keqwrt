@@ -30,6 +30,7 @@ Each release includes `SHA256SUMS` with the hash of every file. Releases are bui
 - Separate mode for selected LAN devices: follow rules, always use the tunnel or bypass it
 - Active connections list with the device and the rule applied to each one
 - Local DNS interception and traffic blocking on tunnel failure
+- Router-wide IPv6 switch under Settings → Tunnel, with restoration of the previous IPv6 settings
 
 ## Supported formats
 

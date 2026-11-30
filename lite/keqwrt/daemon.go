@@ -560,7 +560,7 @@ func (rt *DaemonRuntime) handleSwitch(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "no active server", http.StatusBadRequest)
 		return
 	}
-	if err := HotSwapProxyOutbound(rt.instance, srv, st.IPv6); err != nil {
+	if err := HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6()); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -579,7 +579,7 @@ func (rt *DaemonRuntime) handleReload(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("ipv6Changed") == "1" {
 		if srv := st.ActiveServer(); srv != nil {
-			_ = HotSwapProxyOutbound(rt.instance, srv, st.IPv6)
+			_ = HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6())
 		}
 	}
 	if err := HotReloadRoutingAndDNS(rt.instance, st, rt.listsDir); err != nil {
@@ -646,7 +646,7 @@ func (rt *DaemonRuntime) StartAsyncPing(subID string) {
 			})
 			if merr == nil && updated != nil {
 				if srv := updated.ActiveServer(); srv != nil {
-					if HotSwapProxyOutbound(rt.instance, srv, updated.IPv6) == nil {
+					if HotSwapProxyOutbound(rt.instance, srv, updated.routeIPv6()) == nil {
 						rt.syncConfigPB(updated)
 					}
 				}

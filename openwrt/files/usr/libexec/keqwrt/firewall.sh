@@ -89,6 +89,12 @@ apply_rules() {
 
 	DNS_CHAIN=""
 	if [ "${HIJACK_DNS:-1}" = "1" ]; then
+		DNS_V6=""
+		if [ "${IPV6_DISABLED:-0}" != "1" ]; then
+			DNS_V6="
+		meta nfproto ipv6 udp dport 53 redirect to :$DNS_PORT
+		meta nfproto ipv6 tcp dport 53 redirect to :$DNS_PORT"
+		fi
 		DNS_CHAIN="
 	chain dns_hijack {
 		type nat hook prerouting priority dstnat - 5; policy accept;
@@ -99,8 +105,7 @@ apply_rules() {
 		$DIRECT_RULE
 		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 53 redirect to :$DNS_PORT
 		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 53 redirect to :$DNS_PORT
-		meta nfproto ipv6 udp dport 53 redirect to :$DNS_PORT
-		meta nfproto ipv6 tcp dport 53 redirect to :$DNS_PORT
+		$DNS_V6
 	}"
 	fi
 

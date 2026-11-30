@@ -6,6 +6,7 @@ MNT_DIR=/var/run/keqwrt/core
 XRAY_BIN=/var/run/keqwrt/core/xray
 STATE_FILE=/etc/keqwrt/state.json
 LANGUAGE_FILE=/etc/keqwrt/language
+IPV6_DISABLED=/etc/keqwrt/ipv6_disabled
 
 daemon_alive() {
 	[ -f "$RUN_DIR/daemon.pid" ] || return 1
@@ -35,6 +36,8 @@ case "$1" in
 	"get_overview": {},
 	"get_language": {},
 	"set_language": { "language": "str" },
+	"get_router_ipv6": {},
+	"set_router_ipv6": { "disabled": true },
 	"poll_status": {},
 	"toggle_vpn": { "on": true },
 	"pick_server": { "id": "str" },
@@ -62,6 +65,38 @@ EOF
 		;;
 	call)
 		case "$2" in
+			get_router_ipv6)
+				cat >/dev/null
+				if [ -f "$IPV6_DISABLED" ]; then
+					echo '{"disabled":true}'
+				else
+					echo '{"disabled":false}'
+				fi
+				exit 0
+				;;
+			set_router_ipv6)
+				input=$(cat)
+				disabled=$(jsonfilter -q -s "$input" -e '@.disabled')
+				case "$disabled" in
+					true) action=disable ;;
+					false) action=restore ;;
+					*) echo '{"ok":false,"error":"Invalid IPv6 setting"}'; exit 0 ;;
+				esac
+				if changed=$(/usr/libexec/keqwrt/ipv6.sh "$action"); then
+					if [ "$changed" = changed ]; then
+						if daemon_alive || [ -f "$RUN_DIR/start.seq" ]; then
+							/etc/init.d/keqwrt restart >/dev/null 2>&1 || logger -t keqwrt "could not restart the tunnel after changing router IPv6"
+						fi
+						if [ "$action" = restore ]; then
+							ubus call network restart >/dev/null 2>&1 || logger -t keqwrt "could not restart the network after restoring IPv6"
+						fi
+					fi
+					printf '{"ok":true,"disabled":%s}\n' "$disabled"
+				else
+					echo '{"ok":false,"error":"Could not change the router IPv6 setting"}'
+				fi
+				exit 0
+				;;
 			get_language)
 				cat >/dev/null
 				language=auto

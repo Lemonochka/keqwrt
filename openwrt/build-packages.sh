@@ -53,6 +53,7 @@ chmod 0755 \
 	"$UI_PKG/data/etc/init.d/keqwrt" \
 	"$UI_PKG/data/etc/uci-defaults/99-keqwrt" \
 	"$UI_PKG/data/usr/libexec/keqwrt/firewall.sh" \
+	"$UI_PKG/data/usr/libexec/keqwrt/ipv6.sh" \
 	"$UI_PKG/data/usr/libexec/rpcd/luci.keqwrt"
 
 INSTALLED_UI=$(du -sb "$UI_PKG/data" | awk '{print $1}')
@@ -117,7 +118,7 @@ APK_BIN="$(ensure_apk_mkpkg)"
 cat > "$WORK/apk-postinst.sh" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-chmod 0755 /etc/init.d/keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/rpcd/luci.keqwrt 2>/dev/null || true
+chmod 0755 /etc/init.d/keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/keqwrt/ipv6.sh /usr/libexec/rpcd/luci.keqwrt 2>/dev/null || true
 grep -q '^/etc/keqwrt$' /etc/sysupgrade.conf 2>/dev/null || echo '/etc/keqwrt' >> /etc/sysupgrade.conf
 rm -f /etc/uci-defaults/99-keqwrt
 /etc/init.d/keqwrt enable >/dev/null 2>&1 || true

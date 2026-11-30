@@ -106,11 +106,11 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 		return nil, errors.New("нет ни одного сервера: добавьте подписку или ссылку")
 	}
 
-	proxyOut, err := buildServerOutboundWithStrategy("proxy", srv, st.IPv6)
+	proxyOut, err := buildServerOutboundWithStrategy("proxy", srv, st.routeIPv6())
 	if err != nil {
 		return nil, err
 	}
-	directOut := buildDirectOutbound("direct", st.IPv6)
+	directOut := buildDirectOutbound("direct", st.routeIPv6())
 	blockOut := buildBlockOutbound("block")
 
 	dnsApp, blockDomainRules := buildDNSAndRoutingInputs(st, srv, listsDir)
@@ -128,7 +128,9 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 		buildDokodemoInbound("in-tproxy", TProxyPort, tproxyNets, tproxyMode, true),
 		buildDokodemoInbound("in-dev-proxy", DevProxyPort, tproxyNets, tproxyMode, true),
 		buildDNSInbound("in-dns", DNSListenPort, false),
-		buildDNSInbound("in-dns6", DNSListenPort, true),
+	}
+	if !st.routerIPv6Off {
+		inbounds = append(inbounds, buildDNSInbound("in-dns6", DNSListenPort, true))
 	}
 
 	return &core.Config{
@@ -378,7 +380,7 @@ func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) err
 			}
 		}
 		replaceOutbound("dns-out", dnsOutCfg)
-		replaceOutbound("direct", buildDirectOutbound("direct", st.IPv6))
+		replaceOutbound("direct", buildDirectOutbound("direct", st.routeIPv6()))
 	}
 
 	if rt, ok := inst.GetFeature(routing.RouterType()).(*approuter.Router); ok && rt != nil {
@@ -1032,7 +1034,7 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 	proxyNSAddr := resolveProxyDNSEndpoint(st.DnsProxy)
 
 	qs := appdns.QueryStrategy_USE_IP4
-	if st.IPv6 {
+	if st.routeIPv6() {
 		qs = appdns.QueryStrategy_USE_IP
 	}
 
