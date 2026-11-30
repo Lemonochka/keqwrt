@@ -6,6 +6,8 @@
 				"luci.keqwrt": [
 					"get_overview",
 					"get_language",
+				"update_status",
+				"check_update",
 					"get_router_ipv6",
 					"poll_status",
 					"check_domain",
@@ -36,7 +38,8 @@
 					"set_settings",
 					"set_language",
 					"set_router_ipv6",
-					"update_lists"
+				"update_lists",
+				"install_update"
 				]
 			}
 		}

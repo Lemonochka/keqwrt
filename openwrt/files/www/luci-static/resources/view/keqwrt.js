@@ -8,6 +8,9 @@
 var callGetOverview = rpc.declare({ object: 'luci.keqwrt', method: 'get_overview' });
 var callGetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'get_language' });
 var callSetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'set_language', params: ['language'] });
+var callUpdateStatus = rpc.declare({ object: 'luci.keqwrt', method: 'update_status', reject: true });
+var callCheckUpdate = rpc.declare({ object: 'luci.keqwrt', method: 'check_update', reject: true });
+var callInstallUpdate = rpc.declare({ object: 'luci.keqwrt', method: 'install_update', params: ['version'], reject: true });
 var callGetRouterIPv6 = rpc.declare({ object: 'luci.keqwrt', method: 'get_router_ipv6' });
 var callSetRouterIPv6 = rpc.declare({ object: 'luci.keqwrt', method: 'set_router_ipv6', params: ['disabled'] });
 var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status' });
@@ -561,6 +564,8 @@ return view.extend({
 			connFilter: '',
 			conns: [],
 			logsText: null,
+			update: { state: 'idle' },
+			updateLoaded: false,
 			checkTimer: null
 		};
 
@@ -946,10 +951,99 @@ return view.extend({
 				'<div id="keq-conns-list">' + renderConnsCards() + '</div>';
 		}
 
+		var updateErrors = {
+			github: 'Could not check the latest release on GitHub.',
+			missing_files: 'The release is missing files for this router.',
+			download: 'The update could not be downloaded.',
+			checksum: 'The update checksum did not match.',
+			low_memory: 'There is not enough RAM to download the update.',
+			low_flash: 'There is not enough free flash to prepare the update.',
+			unsupported_arch: 'This router architecture is unsupported.',
+			installed_version: 'Could not read the installed keqwrt version.',
+			release_changed: 'The release changed. Check for updates again.',
+			stop_tunnel: 'Could not stop the VPN for the update.',
+			install: 'Could not install the update.',
+			start_tunnel: 'The update was installed, but the VPN did not start.',
+			interrupted: 'The update operation was interrupted.'
+		};
+
+		function updatePending(state) {
+			return ['checking', 'downloading', 'installing'].indexOf(state) !== -1;
+		}
+
+		function renderUpdate() {
+			var update = vm.update;
+			var labels = {
+				checking: 'Checking GitHub…',
+				current: 'Latest version is installed',
+				downloading: 'Downloading and verifying the update…',
+				installing: 'Installing the update. If VPN is on, it will reconnect.',
+				waiting: 'Waiting for the router…',
+				done: 'Update installed'
+			};
+			var current = update.current ? tr('Installed version %s').replace('%s', update.current) : '';
+			var status = labels[update.state] ? tr(labels[update.state]) : '';
+			if (update.state === 'error')
+				status = tr(updateErrors[update.error] || 'Could not reach the update service.');
+			if (update.state === 'available')
+				status = tr('Version %s is available').replace('%s', update.latest);
+
+			var buttons = '<button type="button" class="keq-btn" data-act="check-update"' +
+				(updatePending(update.state) || update.state === 'waiting' ? ' disabled' : '') + '>' + tr('Check for updates') + '</button>';
+			if (update.state === 'available') {
+				buttons = '<a class="keq-btn" href="https://github.com/Lemonochka/keqwrt/releases/tag/v' +
+					encodeURIComponent(update.latest) + '" target="_blank" rel="noopener noreferrer">' + tr('What’s new') + '</a>' +
+					'<button type="button" class="keq-btn keq-btn-pri" data-act="install-update">' + tr('Update') + '</button>' + buttons;
+			} else if (update.state === 'done' || update.error === 'start_tunnel') {
+				buttons = '<button type="button" class="keq-btn" data-act="reload-update">' + tr('Reload keqwrt') + '</button>';
+			}
+			return '<div class="keq-head"><span>' + tr('keqwrt update') + '</span></div>' +
+				'<div class="keq-rows"><div class="keq-row" style="flex-wrap:wrap">' +
+					'<div aria-live="polite">' + (current ? '<div>' + esc(current) + '</div>' : '') +
+						(status ? '<small style="color:var(--muted)">' + esc(status) + '</small>' : '') + '</div>' +
+					'<div style="display:flex;flex-wrap:wrap;gap:6px">' + buttons + '</div>' +
+				'</div></div>';
+		}
+
+		function setUpdate(update) {
+			vm.update = update;
+			var section = bodyEl.querySelector('#keq-update');
+			if (section) section.innerHTML = renderUpdate();
+		}
+
+		function watchUpdate(request, auto, failures) {
+			request.then(function(update) {
+				if (!update || !update.state) throw new Error('Empty update status');
+				if (auto && (update.state === 'idle' ||
+					(['current', 'available', 'error', 'done'].indexOf(update.state) !== -1 &&
+						Date.now() / 1000 - update.checkedAt >= 1800))) {
+					checkUpdate(update.current);
+					return;
+				}
+				setUpdate(update);
+				if (updatePending(update.state))
+					setTimeout(function() { watchUpdate(callUpdateStatus(), false, 0); }, 1500);
+			}).catch(function() {
+				if ((vm.update.state === 'downloading' || vm.update.state === 'installing' ||
+					vm.update.state === 'waiting') && failures < 20) {
+					setUpdate({ state: 'waiting', current: vm.update.current });
+					setTimeout(function() { watchUpdate(callUpdateStatus(), false, failures + 1); }, 1500);
+				} else {
+					setUpdate({ state: 'error', current: vm.update.current });
+				}
+			});
+		}
+
+		function checkUpdate(current) {
+			setUpdate({ state: 'checking', current: current || vm.update.current });
+			watchUpdate(callCheckUpdate(), false, 0);
+		}
+
 		function renderSettings() {
 			var st = vm.data.state;
 			var directLabel = st.dnsDirect === 'dhcp' ? tr('From ISP') : st.dnsDirect;
-			return '<section class="keq-box">' +
+			return '<section class="keq-box" id="keq-update">' + renderUpdate() + '</section>' +
+			'<section class="keq-box">' +
 				'<div class="keq-row">' +
 					'<label for="keq-language">' + tr('Language') + '</label>' +
 					'<select id="keq-language" class="keq-input">' +
@@ -1138,6 +1232,7 @@ return view.extend({
 		root.addEventListener('click', function(ev) {
 			var tabBtn = ev.target.closest('[data-tab]');
 			if (tabBtn) {
+				var previousTab = vm.tab;
 				vm.tab = tabBtn.getAttribute('data-tab');
 				renderAll();
 				if (vm.tab === 'conns') {
@@ -1148,6 +1243,12 @@ return view.extend({
 						}
 					});
 				} else if (vm.tab === 'settings') {
+					if (!vm.updateLoaded || (previousTab !== 'settings' && !updatePending(vm.update.state) &&
+						vm.update.state !== 'waiting' && Date.now() / 1000 - (vm.update.checkedAt || 0) >= 1800)) {
+						vm.updateLoaded = true;
+						setUpdate({ state: 'checking', current: vm.update.current });
+						watchUpdate(callUpdateStatus(), true, 0);
+					}
 					callLogs().then(function(r) {
 						if (r && r.logs) {
 							vm.logsText = r.logs;
@@ -1162,6 +1263,20 @@ return view.extend({
 			var actEl = ev.target.closest('[data-act]');
 			if (!actEl) return;
 			var act = actEl.getAttribute('data-act');
+			if (act === 'check-update') {
+				if (!updatePending(vm.update.state) && vm.update.state !== 'waiting') checkUpdate();
+				return;
+			}
+			if (act === 'install-update' && vm.update.state === 'available') {
+				var latest = vm.update.latest;
+				setUpdate({ state: 'downloading', current: vm.update.current });
+				watchUpdate(callInstallUpdate(latest), false, 0);
+				return;
+			}
+			if (act === 'reload-update') {
+				window.location.reload();
+				return;
+			}
 
 			if (act === 'modal-bg' && ev.target !== actEl) return;
 			if (act === 'close-modal' || act === 'modal-bg') {
@@ -1430,7 +1545,7 @@ return view.extend({
 		renderAll();
 
 		poll.add(function() {
-			if (vm.busy) return Promise.resolve();
+			if (vm.busy || vm.update.state === 'installing' || vm.update.state === 'waiting') return Promise.resolve();
 			if (vm.tab === 'conns') {
 				return callConnections().then(function(r) {
 					if (r && r.connections) {

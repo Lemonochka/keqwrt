@@ -36,6 +36,9 @@ case "$1" in
 	"get_overview": {},
 	"get_language": {},
 	"set_language": { "language": "str" },
+	"update_status": {},
+	"check_update": {},
+	"install_update": { "version": "str" },
 	"get_router_ipv6": {},
 	"set_router_ipv6": { "disabled": true },
 	"poll_status": {},
@@ -65,6 +68,17 @@ EOF
 		;;
 	call)
 		case "$2" in
+			update_status|check_update)
+				cat >/dev/null
+				action=status
+				[ "$2" = check_update ] && action=check
+				exec /usr/libexec/keqwrt/update.sh "$action"
+				;;
+			install_update)
+				input=$(cat)
+				version=$(jsonfilter -q -s "$input" -e '@.version')
+				exec /usr/libexec/keqwrt/update.sh install "$version"
+				;;
 			get_router_ipv6)
 				cat >/dev/null
 				if [ -f "$IPV6_DISABLED" ]; then
@@ -153,6 +167,14 @@ EOF
 				cat "$RUN_DIR/conns.json"
 				exit 0
 			fi
+		fi
+		update_dir=/var/run/keqwrt-update
+		if [ -f "$update_dir/status.json" ] &&
+			[ "$(jsonfilter -q -i "$update_dir/status.json" -e '@.state')" = installing ] &&
+			! flock -n 8 8<"$update_dir/lock"; then
+			cat >/dev/null
+			echo '{"ok":false,"error":"keqwrt is being updated. Try again after installation."}'
+			exit 0
 		fi
 		ensure_bin
 		RC=$?

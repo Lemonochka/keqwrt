@@ -49,11 +49,14 @@ echo "[3/4] Building luci-app-keqwrt_${VERSION}_all.ipk..."
 UI_PKG="$WORK/luci-pkg"
 mkdir -p "$UI_PKG/CONTROL" "$UI_PKG/data"
 cp -r "$ROOT/openwrt/files/"* "$UI_PKG/data/"
+mkdir -p "$UI_PKG/data/usr/share/keqwrt"
+printf '%s\n' "$VERSION" > "$UI_PKG/data/usr/share/keqwrt/version"
 chmod 0755 \
 	"$UI_PKG/data/etc/init.d/keqwrt" \
 	"$UI_PKG/data/etc/uci-defaults/99-keqwrt" \
 	"$UI_PKG/data/usr/libexec/keqwrt/firewall.sh" \
 	"$UI_PKG/data/usr/libexec/keqwrt/ipv6.sh" \
+	"$UI_PKG/data/usr/libexec/keqwrt/update.sh" \
 	"$UI_PKG/data/usr/libexec/rpcd/luci.keqwrt"
 
 INSTALLED_UI=$(du -sb "$UI_PKG/data" | awk '{print $1}')
