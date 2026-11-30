@@ -1,8 +1,11 @@
 package keqwrt
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,6 +16,52 @@ import (
 	"github.com/xtls/xray-core/core"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestStreamedListsMatchCanonicalEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		scan        func(*bufio.Scanner, func(proto.Message) error) error
+		write       func(string, map[string][]string) error
+		want        []string
+	}{
+		{
+			name:  "domains",
+			input: "Example.com\ndomain:example.com\nfull:Ads.example # trailing comment\n",
+			scan: func(sc *bufio.Scanner, add func(proto.Message) error) error {
+				return scanPlainDomains(sc, false, add)
+			},
+			write: writeGeoSiteMap,
+			want:  []string{"domain:example.com", "full:ads.example"},
+		},
+		{
+			name:  "IPs",
+			input: "192.0.2.20/24\n2001:db8::1\ninvalid\n",
+			scan:  scanPlainCIDRs,
+			write: writeGeoIPMap,
+			want:  []string{"192.0.2.0/24", "2001:db8::1/128"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.input))
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			gotPath, wantPath := filepath.Join(dir, "got.dat"), filepath.Join(dir, "want.dat")
+			if err := refreshPlainList(server.URL, gotPath, "TEST", 0, tc.scan); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.write(wantPath, map[string][]string{"TEST": tc.want}); err != nil {
+				t.Fatal(err)
+			}
+			got, gotErr := os.ReadFile(gotPath)
+			want, wantErr := os.ReadFile(wantPath)
+			if gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("encoded list differs: got %x (%v), want %x (%v)", got, gotErr, want, wantErr)
+			}
+		})
+	}
+}
 
 func TestDeleteLastServerStopsVPN(t *testing.T) {
 	for _, method := range []string{"del_server", "del_sub"} {

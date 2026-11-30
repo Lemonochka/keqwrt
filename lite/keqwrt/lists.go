@@ -15,6 +15,7 @@ import (
 
 	"github.com/xtls/xray-core/common/geodata"
 	xnet "github.com/xtls/xray-core/common/net"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -203,27 +204,15 @@ func UpdateMicroLists(dir string, st *State) error {
 	}
 	var firstErr error
 	if st == nil || st.PresetOn("refilter") {
-		if rules, err := fetchPlainList(RefilterDomainsURL, func(r io.Reader) ([]string, error) {
-			return parsePlainDomainLines(r, false)
-		}); err == nil {
-			if len(rules) > 50 {
-				_ = writeGeoSiteMap(filepath.Join(dir, "refilter.dat"), map[string][]string{"REFILTER": rules})
-			}
-		} else if firstErr == nil {
+		if err := refreshPlainList(RefilterDomainsURL, filepath.Join(dir, "refilter.dat"), "REFILTER", 50, func(sc *bufio.Scanner, add func(proto.Message) error) error {
+			return scanPlainDomains(sc, false, add)
+		}); err != nil {
 			firstErr = fmt.Errorf("Re-filter domains: %w", err)
 		}
-		if cidrs, err := fetchPlainList(RefilterIPsURL, parsePlainCIDRLines); err == nil {
-			if len(cidrs) > 10 {
-				_ = writeGeoIPMap(filepath.Join(dir, "refilter-ip.dat"), map[string][]string{"REFILTER": cidrs})
-			}
-		}
+		_ = refreshPlainList(RefilterIPsURL, filepath.Join(dir, "refilter-ip.dat"), "REFILTER", 10, scanPlainCIDRs)
 	}
 	if st == nil || st.PresetOn("ru") {
-		if cidrs, err := fetchPlainList(RuIPsURL, parsePlainCIDRLines); err == nil {
-			if len(cidrs) > 50 {
-				_ = writeGeoIPMap(filepath.Join(dir, "ru-ip.dat"), map[string][]string{"RU": cidrs})
-			}
-		}
+		_ = refreshPlainList(RuIPsURL, filepath.Join(dir, "ru-ip.dat"), "RU", 50, scanPlainCIDRs)
 	}
 	if st != nil && st.PresetOn("ads") {
 		if err := refreshAdsList(dir); err != nil && firstErr == nil {
@@ -237,13 +226,9 @@ func refreshAdsList(dir string) error {
 	if err := EnsureListsDir(dir); err != nil {
 		return err
 	}
-	rules, err := fetchPlainList(AdsDomainsURL, func(r io.Reader) ([]string, error) {
-		return parsePlainDomainLines(r, true)
+	return refreshPlainList(AdsDomainsURL, filepath.Join(dir, "ads.dat"), "ADS", 50, func(sc *bufio.Scanner, add func(proto.Message) error) error {
+		return scanPlainDomains(sc, true, add)
 	})
-	if err != nil || len(rules) <= 50 {
-		return err
-	}
-	return writeGeoSiteMap(filepath.Join(dir, "ads.dat"), map[string][]string{"ADS": rules})
 }
 
 // EnsureGeoSiteCode fetches a single community geosite category on-demand if missing from geosite.dat.
@@ -347,20 +332,54 @@ func parseCommunityDataFile(b []byte, depth int) []string {
 	return out
 }
 
-func fetchPlainList(rawURL string, parse func(io.Reader) ([]string, error)) ([]string, error) {
-	var rules []string
+// GeoSiteList and GeoIPList share the same outer entry, code and item field numbers.
+func refreshPlainList(rawURL, path, code string, minimum int, scan func(*bufio.Scanner, func(proto.Message) error) error) error {
+	var entry []byte
+	count := 0
 	_, err := readURLWithFallback(rawURL, 20*time.Second, func(r io.Reader) error {
-		var err error
-		rules, err = parse(r)
-		return err
+		entry = protowire.AppendTag(entry[:0], 1, protowire.BytesType)
+		entry = protowire.AppendString(entry, code)
+		count = 0
+		sc := bufio.NewScanner(r)
+		if err := scan(sc, func(item proto.Message) error {
+			count++
+			entry = protowire.AppendTag(entry, 2, protowire.BytesType)
+			entry = protowire.AppendVarint(entry, uint64(proto.Size(item)))
+			var err error
+			entry, err = proto.MarshalOptions{}.MarshalAppend(entry, item)
+			return err
+		}); err != nil {
+			return err
+		}
+		return sc.Err()
 	})
-	return rules, err
+	if err != nil || count <= minimum {
+		return err
+	}
+	outer := protowire.AppendTag(nil, 1, protowire.BytesType)
+	outer = protowire.AppendVarint(outer, uint64(len(entry)))
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0644); err == nil {
+		_, err = f.Write(outer)
+	}
+	if err == nil {
+		_, err = f.Write(entry)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
-func parsePlainDomainLines(r io.Reader, hostsFormat bool) ([]string, error) {
-	seen := map[string]bool{}
-	var out []string
-	sc := bufio.NewScanner(r)
+func scanPlainDomains(sc *bufio.Scanner, hostsFormat bool, add func(proto.Message) error) error {
+	seen := map[string]struct{}{}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
@@ -380,21 +399,23 @@ func parsePlainDomainLines(r io.Reader, hostsFormat bool) ([]string, error) {
 		if line == "" || line == "localhost" || line == "0.0.0.0" {
 			continue
 		}
-		r := line
-		if !strings.Contains(r, ":") {
-			r = "domain:" + r
+		key := line
+		if name, ok := strings.CutPrefix(line, "domain:"); ok && !strings.Contains(name, ":") {
+			key = name
 		}
-		if !seen[r] {
-			seen[r] = true
-			out = append(out, r)
+		if _, ok := seen[key]; !ok {
+			if dom := stringToGeoDomain(line); dom != nil {
+				seen[key] = struct{}{}
+				if err := add(dom); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	return out, sc.Err()
+	return nil
 }
 
-func parsePlainCIDRLines(r io.Reader) ([]string, error) {
-	var out []string
-	sc := bufio.NewScanner(r)
+func scanPlainCIDRs(sc *bufio.Scanner, add func(proto.Message) error) error {
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
@@ -403,17 +424,20 @@ func parsePlainCIDRLines(r io.Reader) ([]string, error) {
 		if line == "" {
 			continue
 		}
-		if _, err := netip.ParsePrefix(line); err == nil {
-			out = append(out, line)
-		} else if a, err := netip.ParseAddr(line); err == nil {
-			if a.Is4() {
-				out = append(out, a.String()+"/32")
-			} else {
-				out = append(out, a.String()+"/128")
+		pfx, err := netip.ParsePrefix(line)
+		if err != nil {
+			addr, err := netip.ParseAddr(line)
+			if err != nil || addr.Zone() != "" {
+				continue
 			}
+			pfx = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		pfx = pfx.Masked()
+		if err := add(&geodata.CIDR{Ip: pfx.Addr().AsSlice(), Prefix: uint32(pfx.Bits())}); err != nil {
+			return err
 		}
 	}
-	return out, sc.Err()
+	return nil
 }
 
 func writeGeoSiteMap(path string, entries map[string][]string) error {
