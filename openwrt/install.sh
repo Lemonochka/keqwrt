@@ -15,9 +15,13 @@ detect_arch() {
 		armv7*|arm*)   echo "armv7" ;;
 		x86_64|amd64)  echo "amd64" ;;
 		mips)
-			# Distinguish big-endian vs little-endian MIPS via ELF endianness byte of /bin/busybox (0x01=LE, 0x02=BE)
-			END=$(dd if=/bin/busybox bs=1 skip=5 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-			if [ "$END" = "01" ]; then echo "mipsle"; else echo "mips"; fi
+			# Both MIPS variants report "mips" and stock OpenWrt lacks od.
+			END=$(dd if=/bin/busybox bs=1 skip=5 count=1 2>/dev/null) || END=
+			case "$END" in
+				"$(printf '\001')") echo "mipsle" ;;
+				"$(printf '\002')") echo "mips" ;;
+				*) echo "unsupported:$M (could not read ELF byte order)" ;;
+			esac
 			;;
 		mipsel*|mipsle*) echo "mipsle" ;;
 		*) echo "unsupported:$M" ;;
@@ -75,6 +79,14 @@ else
 	echo "Archive ${TARBALL} not found in ${SCRIPT_DIR} or /tmp" >&2
 	exit 1
 fi
+
+case "${ARCHIVE##*/}" in
+	"$TARBALL") ;;
+	keqwrt-"$VER"-*.tar.gz)
+		echo "Expected $TARBALL for this router, got ${ARCHIVE##*/}" >&2
+		exit 1
+		;;
+esac
 
 CORE_MEMBER=$(tar -tzf "$ARCHIVE" | awk '/^(\.\/)?usr\/share\/keqwrt\/xray\.sqfs$/ {print}')
 [ -n "$CORE_MEMBER" ] || { echo "Archive has no xray.sqfs image" >&2; exit 1; }
@@ -137,5 +149,7 @@ if [ "$WAS_ENABLED" = "1" ]; then
 fi
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
 
-LAN_IP=$(uci -q get network.lan.ipaddr || echo "192.168.1.1")
-echo "keqwrt installed -> http://${LAN_IP}/cgi-bin/luci/admin/services/keqwrt"
+LAN_IP=$(uci -q get network.lan.ipaddr) || LAN_IP=
+LAN_IP=${LAN_IP%%[[:space:]]*}
+LAN_IP=${LAN_IP%%/*}
+echo "keqwrt installed -> http://${LAN_IP:-192.168.1.1}/cgi-bin/luci/admin/services/keqwrt"

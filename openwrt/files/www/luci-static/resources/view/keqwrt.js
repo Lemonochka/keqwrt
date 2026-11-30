@@ -17,7 +17,7 @@ var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status'
 var callToggleVpn   = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_vpn', params: ['on'] });
 var callPickServer  = rpc.declare({ object: 'luci.keqwrt', method: 'pick_server', params: ['id'] });
 var callSetAuto     = rpc.declare({ object: 'luci.keqwrt', method: 'set_auto', params: ['subId', 'auto'] });
-var callAddInput    = rpc.declare({ object: 'luci.keqwrt', method: 'add_input', params: ['text'] });
+var callAddInput    = rpc.declare({ object: 'luci.keqwrt', method: 'add_input', params: ['text'], reject: true });
 var callRefreshSub  = rpc.declare({ object: 'luci.keqwrt', method: 'refresh_sub', params: ['id'] });
 var callDelSub      = rpc.declare({ object: 'luci.keqwrt', method: 'del_sub', params: ['id'] });
 var callDelServer   = rpc.declare({ object: 'luci.keqwrt', method: 'del_server', params: ['id'] });
@@ -1043,7 +1043,7 @@ return view.extend({
 			var st = vm.data.state;
 			var directLabel = st.dnsDirect === 'dhcp' ? tr('From ISP') : st.dnsDirect;
 			return '<section class="keq-box" id="keq-update">' + renderUpdate() + '</section>' +
-			'<section class="keq-box">' +
+			'<section class="keq-box keq-rows">' +
 				'<div class="keq-row">' +
 					'<label for="keq-language">' + tr('Language') + '</label>' +
 					'<select id="keq-language" class="keq-input">' +
