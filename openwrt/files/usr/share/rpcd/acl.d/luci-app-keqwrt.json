@@ -5,6 +5,7 @@
 			"ubus": {
 				"luci.keqwrt": [
 					"get_overview",
+					"get_language",
 					"poll_status",
 					"check_domain",
 					"connections",
@@ -32,6 +33,7 @@
 					"del_rule",
 					"set_device",
 					"set_settings",
+					"set_language",
 					"update_lists"
 				]
 			}

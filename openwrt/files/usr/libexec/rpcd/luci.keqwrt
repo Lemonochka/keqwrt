@@ -5,6 +5,7 @@ RUN_DIR=/var/run/keqwrt
 MNT_DIR=/var/run/keqwrt/core
 XRAY_BIN=/var/run/keqwrt/core/xray
 STATE_FILE=/etc/keqwrt/state.json
+LANGUAGE_FILE=/etc/keqwrt/language
 
 daemon_alive() {
 	[ -f "$RUN_DIR/daemon.pid" ] || return 1
@@ -32,6 +33,8 @@ case "$1" in
 		cat <<'EOF'
 {
 	"get_overview": {},
+	"get_language": {},
+	"set_language": { "language": "str" },
 	"poll_status": {},
 	"toggle_vpn": { "on": true },
 	"pick_server": { "id": "str" },
@@ -58,6 +61,34 @@ case "$1" in
 EOF
 		;;
 	call)
+		case "$2" in
+			get_language)
+				cat >/dev/null
+				language=auto
+				[ ! -f "$LANGUAGE_FILE" ] || read -r language < "$LANGUAGE_FILE"
+				case "$language" in en|ru) ;; *) language=auto ;; esac
+				printf '{"language":"%s"}\n' "$language"
+				exit 0
+				;;
+			set_language)
+				input=$(cat)
+				language=$(jsonfilter -q -s "$input" -e '@.language')
+				case "$language" in
+					auto|en|ru)
+						if mkdir -p "${LANGUAGE_FILE%/*}" && tmp=$(mktemp "$LANGUAGE_FILE.XXXXXX"); then
+							if printf '%s\n' "$language" > "$tmp" && mv -f "$tmp" "$LANGUAGE_FILE"; then
+								printf '{"ok":true,"language":"%s"}\n' "$language"
+								exit 0
+							fi
+							rm -f "$tmp"
+						fi
+						echo '{"ok":false,"error":"Could not save the language setting"}'
+						;;
+					*) echo '{"ok":false,"error":"Unsupported language"}' ;;
+				esac
+				exit 0
+				;;
+		esac
 		if [ "$2" = "poll_status" ] && daemon_alive && [ -f "$RUN_DIR/poll.json" ]; then
 			if [ ! -f "$STATE_FILE" ] || [ "$RUN_DIR/poll.json" -nt "$STATE_FILE" ]; then
 				cat >/dev/null

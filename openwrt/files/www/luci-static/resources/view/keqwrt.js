@@ -3,8 +3,11 @@
 'require rpc';
 'require poll';
 'require ui';
+'require keqwrt.i18n as i18n';
 
 var callGetOverview = rpc.declare({ object: 'luci.keqwrt', method: 'get_overview' });
+var callGetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'get_language' });
+var callSetLanguage = rpc.declare({ object: 'luci.keqwrt', method: 'set_language', params: ['language'] });
 var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status' });
 var callToggleVpn   = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_vpn', params: ['on'] });
 var callPickServer  = rpc.declare({ object: 'luci.keqwrt', method: 'pick_server', params: ['id'] });
@@ -463,19 +466,6 @@ function flagHtml(code) {
 	return '<span style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:14px;border-radius:2px;background:var(--btn);color:var(--muted);flex-shrink:0">' + ICONS.lan + '</span>';
 }
 
-function fmtBytes(n, rate) {
-	var v = Number(n || 0);
-	var suf = rate ? '/с' : '';
-	if (v < 1024) return v + ' Б' + suf;
-	if (v < 1048576) return (v / 1024).toFixed(v < 10240 ? 1 : 0).replace('.', ',') + ' КБ' + suf;
-	if (v < 1073741824) return (v / 1048576).toFixed(1).replace('.', ',') + ' МБ' + suf;
-	return (v / 1073741824).toFixed(1).replace('.', ',') + ' ГБ' + suf;
-}
-
-function fmtGiB(bytes) {
-	return (Number(bytes || 0) / 1073741824).toFixed(1).replace('.', ',');
-}
-
 function fmtUptime(sec) {
 	var s = Math.max(0, Math.floor(Number(sec || 0)));
 	var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
@@ -506,17 +496,42 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
-		return callGetOverview();
+		return Promise.all([callGetOverview(), L.resolveDefault(callGetLanguage(), {})]);
 	},
 
-	render: function(initial) {
-		var self = this;
+	render: function(data) {
+		var initial = data[0];
+		var languageChoice = (data[1] || {}).language || 'auto';
+		var systemLanguage = document.documentElement.lang;
+		var language = i18n.language(languageChoice, systemLanguage);
+
+		function tr(message) { return i18n.text(language, message); }
+		function serverLabel(value) {
+			return language === 'en' ? tr(value) : value;
+		}
+		function connDevice(c) { return c.srcIp ? c.dev : serverLabel(c.dev); }
+		function decimal(value, places) {
+			var formatted = value.toFixed(places);
+			return language === 'ru' ? formatted.replace('.', ',') : formatted;
+		}
+		function fmtGiB(bytes) {
+			return decimal(Number(bytes || 0) / 1073741824, 1);
+		}
+		function fmtBytes(n, rate) {
+			var v = Number(n || 0);
+			var suffix = rate ? tr('/s') : '';
+			if (v < 1024) return v + ' ' + tr('B') + suffix;
+			if (v < 1048576) return decimal(v / 1024, v < 10240 ? 1 : 0) + ' ' + tr('KB') + suffix;
+			if (v < 1073741824) return decimal(v / 1048576, 1) + ' ' + tr('MB') + suffix;
+			return decimal(v / 1073741824, 1) + ' ' + tr('GB') + suffix;
+		}
+
 		if (initial && initial.ok === false && initial.error) {
-			ui.addNotification(null, E('p', initial.error), 'danger');
+			ui.addNotification(null, E('p', i18n.error(language, initial.error)), 'danger');
 		}
 
 		var styleEl = E('style', {}, CSS);
-		var root = E('div', { 'class': 'keq-root ' + (detectDarkTheme() ? 'keq-dark' : 'keq-light') });
+		var root = E('div', { 'lang': language, 'class': 'keq-root ' + (detectDarkTheme() ? 'keq-dark' : 'keq-light') });
 		var tabsEl = E('div', { 'class': 'keq-tabs' });
 		var bodyEl = E('div', { 'class': 'keq-stack' });
 		var modalHost = E('div');
@@ -542,7 +557,7 @@ return view.extend({
 			ruleHint: null,
 			connFilter: '',
 			conns: [],
-			logsText: 'Загрузка…',
+			logsText: null,
 			checkTimer: null
 		};
 
@@ -599,7 +614,7 @@ return view.extend({
 				vm.busy = false;
 				root.classList.remove('keq-busy');
 				if (res && res.ok === false && res.error) {
-					ui.addNotification(null, E('p', res.error), 'warning');
+					ui.addNotification(null, E('p', i18n.error(language, res.error)), 'warning');
 				} else if (res && res.state) {
 					vm.data = res;
 					vm.pinging = !!res.pinging;
@@ -617,14 +632,14 @@ return view.extend({
 
 		function renderTabs() {
 			var items = [
-				['servers', 'Серверы'],
-				['routing', 'Маршруты'],
-				['devices', 'Устройства'],
-				['conns', 'Соединения'],
-				['settings', 'Настройки']
+				['servers', tr('Servers')],
+				['routing', tr('Routes')],
+				['devices', tr('Devices')],
+				['conns', tr('Connections')],
+				['settings', tr('Settings')]
 			];
 			var addBtn = vm.tab === 'servers'
-				? '<button type="button" data-act="open-add" class="keq-btn keq-btn-pri" style="height:28px;padding:0 10px;font-size:12px;margin-left:auto;margin-bottom:4px">' + ICONS.plus + '<span>Добавить</span></button>'
+				? '<button type="button" data-act="open-add" class="keq-btn keq-btn-pri" style="height:28px;padding:0 10px;font-size:12px;margin-left:auto;margin-bottom:4px">' + ICONS.plus + '<span>' + tr('Add') + '</span></button>'
 				: '';
 			tabsEl.innerHTML = items.map(function(it) {
 				return '<button type="button" data-tab="' + it[0] + '" class="keq-tab ' + (vm.tab === it[0] ? 'active' : '') + '">' + it[1] + '</button>';
@@ -645,9 +660,9 @@ return view.extend({
 								flagHtml(srv.flag) +
 								'<span style="font-weight:600;font-size:14px">' + esc(srv.name) + '</span>' +
 								'<span class="keq-tag" style="color:var(--muted)">' + esc(srv.proto) + '</span>' +
-								'<span class="keq-mono" style="font-size:12px;font-weight:600;color:' + pingColor(srv.ping) + '">' + (srv.ping != null ? srv.ping + ' мс' : 'N/A') + '</span>' +
+								'<span class="keq-mono" style="font-size:12px;font-weight:600;color:' + pingColor(srv.ping) + '">' + (srv.ping != null ? srv.ping + ' ' + tr('ms') : 'N/A') + '</span>' +
 							'</div>'
-						) : '<span style="color:var(--muted);font-size:13px">Нет серверов</span>') +
+						) : '<span style="color:var(--muted);font-size:13px">' + tr('No servers') + '</span>') +
 						(running ? '<span id="keq-uptime" class="keq-mono" style="font-size:12px;color:var(--muted)">' + fmtUptime(live.uptime) + '</span>' : '') +
 					'</div>' +
 					'<div style="display:flex;align-items:center;justify-content:space-between;gap:14px">' +
@@ -659,7 +674,7 @@ return view.extend({
 							'</div>'
 						) : '') +
 						'<button type="button" data-act="toggle-vpn" ' + (vm.busy ? 'disabled' : '') + ' class="keq-btn ' + (st.vpnOn ? 'keq-btn-stop' : 'keq-btn-pri') + '">' +
-							ICONS.power + '<span>' + (st.vpnOn ? 'Остановить' : 'Запустить') + '</span>' +
+							ICONS.power + '<span>' + (st.vpnOn ? tr('Stop') : tr('Start')) + '</span>' +
 						'</button>' +
 					'</div>' +
 				'</div></section>';
@@ -673,9 +688,9 @@ return view.extend({
 					'<div class="keq-head" style="' + (folded ? 'border-bottom:0' : '') + '">' +
 						'<button type="button" data-act="fold" data-id="' + esc(sub.id) + '" style="display:flex;align-items:center;gap:8px;background:none;border:0;padding:0;color:var(--txt);cursor:pointer;min-width:0">' +
 							'<span style="display:inline-flex;transform:' + (folded ? 'rotate(-90deg)' : 'none') + ';color:var(--muted)">' + ICONS.chev + '</span>' +
-							'<span style="font-weight:600;font-size:13.5px">' + esc(sub.name) + '</span>' +
+							'<span style="font-weight:600;font-size:13.5px">' + esc(sub.id === 'manual' ? tr('Manual') : sub.name) + '</span>' +
 							(sub.totalBytes > 0 ? (
-								'<span class="keq-mono" style="font-size:12px;font-weight:400;color:var(--muted)">' + fmtGiB(sub.usedBytes) + ' / ' + fmtGiB(sub.totalBytes) + ' ГиБ</span>' +
+								'<span class="keq-mono" style="font-size:12px;font-weight:400;color:var(--muted)">' + fmtGiB(sub.usedBytes) + ' / ' + fmtGiB(sub.totalBytes) + ' ' + tr('GiB') + '</span>' +
 								'<span class="keq-hide-sm" style="width:60px;height:5px;border-radius:2px;overflow:hidden;background:var(--border-strong);display:inline-block">' +
 									'<span style="display:block;height:100%;width:' + pct + '%;background:var(--pri)"></span>' +
 								'</span>'
@@ -683,12 +698,12 @@ return view.extend({
 						'</button>' +
 						'<div style="display:flex;align-items:center;gap:5px;flex-shrink:0">' +
 							((sub.url || (sub.servers && sub.servers.length > 1)) ? (
-								'<button type="button" data-act="toggle-auto" data-id="' + esc(sub.id) + '" class="keq-btn ' + (st.autoSubId === sub.id ? 'keq-btn-pri' : '') + '" style="height:26px;padding:0 9px;font-size:12px">Авто</button>'
+								'<button type="button" data-act="toggle-auto" data-id="' + esc(sub.id) + '" class="keq-btn ' + (st.autoSubId === sub.id ? 'keq-btn-pri' : '') + '" style="height:26px;padding:0 9px;font-size:12px">' + tr('Auto') + '</button>'
 							) : '') +
-							'<button type="button" data-act="ping-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn' + (vm.pinging ? ' keq-pinging' : '') + '" title="Проверить пинг">' + ICONS.bolt + '</button>' +
+							'<button type="button" data-act="ping-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn' + (vm.pinging ? ' keq-pinging' : '') + '" title="' + tr('Check latency') + '">' + ICONS.bolt + '</button>' +
 							(sub.url ? (
-								'<button type="button" data-act="refresh-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="Обновить подписку">' + ICONS.refresh + '</button>' +
-								'<button type="button" data-act="del-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="Удалить подписку">' + ICONS.close + '</button>'
+								'<button type="button" data-act="refresh-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="' + tr('Refresh subscription') + '">' + ICONS.refresh + '</button>' +
+								'<button type="button" data-act="del-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="' + tr('Delete subscription') + '">' + ICONS.close + '</button>'
 							) : '') +
 						'</div>' +
 					'</div>' +
@@ -702,8 +717,8 @@ return view.extend({
 										'<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:' + (sel ? '600' : '400') + '">' + esc(s.name) + '</span>' +
 										'<span style="display:flex;align-items:center;gap:7px;flex-shrink:0">' +
 											'<span class="keq-tag" style="color:var(--muted)">' + esc(s.proto) + '</span>' +
-											'<span class="keq-mono" style="font-size:12px;width:46px;text-align:right;color:' + pingColor(s.ping) + '">' + (s.ping != null ? s.ping + ' мс' : 'N/A') + '</span>' +
-											(!sub.url ? '<span data-act="del-srv" data-id="' + esc(s.id) + '" title="Удалить" style="color:var(--muted);padding:0 2px">✕</span>' : '') +
+											'<span class="keq-mono" style="font-size:12px;width:46px;text-align:right;color:' + pingColor(s.ping) + '">' + (s.ping != null ? s.ping + ' ' + tr('ms') : 'N/A') + '</span>' +
+											(!sub.url ? '<span data-act="del-srv" data-id="' + esc(s.id) + '" title="' + tr('Delete') + '" style="color:var(--muted);padding:0 2px">✕</span>' : '') +
 										'</span>' +
 									'</span>' +
 								'</button>';
@@ -719,14 +734,14 @@ return view.extend({
 		function renderRouting() {
 			var st = vm.data.state;
 			var OUT = {
-				proxy: ['Прокси', 'var(--pri)'],
-				direct: ['Напрямую', 'var(--green)'],
-				block: ['Блок', 'var(--red)']
+				proxy: [tr('Proxy'), 'var(--pri)'],
+				direct: [tr('Direct'), 'var(--green)'],
+				block: [tr('Block'), 'var(--red)']
 			};
 			var PRESET_NAMES = {
-				ads: 'Реклама и трекеры',
-				ru: 'Российские сайты',
-				refilter: 'Заблокировано в РФ (Re-filter)'
+				ads: tr('Ads and trackers'),
+				ru: tr('Russian websites'),
+				refilter: tr('Blocked in Russia (Re-filter)')
 			};
 
 			var routes = (st.routes && st.routes.length) ? st.routes : [];
@@ -742,30 +757,30 @@ return view.extend({
 					(canMove ? 'draggable="true" ' : '') +
 					'data-route-id="' + esc(r.id) + '" data-route-sec="' + section + '">' +
 					'<div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">' +
-						(canMove ? '<span class="keq-grip" title="Перетащить для смены приоритета">' + ICONS.grip + '</span>' : '') +
+						(canMove ? '<span class="keq-grip" title="' + tr('Drag to change priority') + '">' + ICONS.grip + '</span>' : '') +
 						'<span class="keq-rtitle ' + (isPreset ? '' : 'keq-mono') + '" style="font-size:' + (isPreset ? '13.5px' : '13px') + ';overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(title) + '</span>' +
 					'</div>' +
 					'<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">' +
 						(canMove ? (
 							'<span style="display:inline-flex;align-items:center;gap:1px;margin-right:2px">' +
-								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="up" ' + (idx === 0 ? 'disabled' : '') + ' class="keq-step-btn" title="Выше по приоритету">' + ICONS.up + '</button>' +
-								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="down" ' + (idx === total - 1 ? 'disabled' : '') + ' class="keq-step-btn" title="Ниже по приоритету">' + ICONS.down + '</button>' +
+								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="up" ' + (idx === 0 ? 'disabled' : '') + ' class="keq-step-btn" title="' + tr('Move up') + '">' + ICONS.up + '</button>' +
+								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="down" ' + (idx === total - 1 ? 'disabled' : '') + ' class="keq-step-btn" title="' + tr('Move down') + '">' + ICONS.down + '</button>' +
 							'</span>'
 						) : '') +
 						(isPreset ? (
 							'<span style="font-size:12px;margin-right:2px;color:' + (r.on ? info[1] : 'var(--muted)') + '">' + info[0] + '</span>'
 						) : (
-							'<button type="button" data-act="cycle-rule" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? info[1] : 'var(--muted)') + '" title="Сменить направление">' + info[0] + '</button>'
+							'<button type="button" data-act="cycle-rule" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? info[1] : 'var(--muted)') + '" title="' + tr('Change destination') + '">' + info[0] + '</button>'
 						)) +
 						'<button type="button" data-act="toggle-route" data-id="' + esc(r.id) + '" data-on="' + (!r.on) + '" class="keq-switch ' + (r.on ? 'on' : '') + '"></button>' +
-						(!isPreset ? '<button type="button" data-act="del-rule" data-id="' + esc(r.id) + '" class="keq-ibtn" style="width:24px;height:24px" title="Удалить">' + ICONS.close + '</button>' : '') +
+						(!isPreset ? '<button type="button" data-act="del-rule" data-id="' + esc(r.id) + '" class="keq-ibtn" style="width:24px;height:24px" title="' + tr('Delete') + '">' + ICONS.close + '</button>' : '') +
 					'</div>' +
 				'</div>';
 			}
 
 			return (blockRoutes.length ? (
 				'<section class="keq-box">' +
-					'<div class="keq-head"><span>Блокировка</span></div>' +
+					'<div class="keq-head"><span>' + tr('Blocking') + '</span></div>' +
 					'<div class="keq-rows" data-drop-sec="block">' +
 						blockRoutes.map(function(r, i) {
 							return renderRouteRow(r, i, blockRoutes.length, 'block');
@@ -775,15 +790,15 @@ return view.extend({
 			) : '') +
 			'<section class="keq-box">' +
 				'<div class="keq-head">' +
-					'<span>Маршруты</span>' +
-					'<button type="button" data-act="update-lists" class="keq-ibtn" title="Обновить списки">' + ICONS.refresh + '</button>' +
+					'<span>' + tr('Routes') + '</span>' +
+					'<button type="button" data-act="update-lists" class="keq-ibtn" title="' + tr('Update lists') + '">' + ICONS.refresh + '</button>' +
 				'</div>' +
 				'<div class="keq-rows" data-drop-sec="main">' +
 					mainRoutes.map(function(r, i) {
 						return renderRouteRow(r, i, mainRoutes.length, 'main');
 					}).join('') +
 					'<div class="keq-row">' +
-						'<span style="font-weight:500">Всё остальное</span>' +
+						'<span style="font-weight:500">' + tr('Everything else') + '</span>' +
 						'<div class="keq-seg">' +
 							['proxy', 'direct', 'block'].map(function(k) {
 								return '<button type="button" data-act="final-out" data-val="' + k + '" class="' + (st.finalOut === k ? 'on' : '') + '">' + OUT[k][0] + '</button>';
@@ -797,9 +812,9 @@ return view.extend({
 								return '<button type="button" data-act="rule-out" data-val="' + k + '" class="' + (vm.ruleOut === k ? 'on' : '') + '">' + OUT[k][0] + '</button>';
 							}).join('') +
 						'</div>' +
-						'<button type="button" data-act="add-rule" class="keq-btn keq-btn-pri" style="padding:0 10px" title="Добавить маршрут">' + ICONS.plus + '</button>' +
+						'<button type="button" data-act="add-rule" class="keq-btn keq-btn-pri" style="padding:0 10px" title="' + tr('Add route') + '">' + ICONS.plus + '</button>' +
 						'<div id="keq-rule-hint" style="width:100%;font-size:12px;color:var(--muted);' + (vm.ruleHint ? '' : 'display:none') + '">' +
-							(vm.ruleHint ? 'Уже покрыто маршрутом <span class="keq-mono">' + esc(vm.ruleHint.rule) + '</span> → <strong style="color:' + (OUT[vm.ruleHint.verdict] || OUT.direct)[1] + '">' + (OUT[vm.ruleHint.verdict] || OUT.direct)[0] + '</strong>' : '') +
+							(vm.ruleHint ? tr('Already covered by') + ' <span class="keq-mono">' + esc(serverLabel(vm.ruleHint.rule)) + '</span> → <strong style="color:' + (OUT[vm.ruleHint.verdict] || OUT.direct)[1] + '">' + (OUT[vm.ruleHint.verdict] || OUT.direct)[0] + '</strong>' : '') +
 						'</div>' +
 					'</div>' +
 				'</div>' +
@@ -820,22 +835,22 @@ return view.extend({
 						'<span class="keq-mono" style="font-size:12px;color:var(--muted)">' + esc(d.ip) + '</span>' +
 					'</div>' +
 					'<div class="keq-seg">' +
-						[['rules', 'По правилам'], ['proxy', 'Прокси'], ['direct', 'Мимо']].map(function(m) {
+						[['rules', tr('Follow rules')], ['proxy', tr('Proxy')], ['direct', tr('Bypass')]].map(function(m) {
 							return '<button type="button" data-act="dev-mode" data-id="' + esc(d.id) + '" data-mode="' + m[0] + '" class="' + (d.mode === m[0] ? 'on' : '') + '">' + m[1] + '</button>';
 						}).join('') +
 					'</div>' +
 				'</div>';
 			}
 
-			return (exc.length ? '<section class="keq-box"><div class="keq-head"><span>Исключения</span></div><div class="keq-rows">' + exc.map(row).join('') + '</div></section>' : '') +
-				'<section class="keq-box"><div class="keq-head"><span>' + (exc.length ? 'По общим правилам' : 'Устройства локальной сети') + '</span></div>' +
-				'<div class="keq-rows">' + (reg.length ? reg.map(row).join('') : '<div class="keq-row" style="color:var(--muted)">Активных арендованных адресов пока нет</div>') + '</div></section>';
+			return (exc.length ? '<section class="keq-box"><div class="keq-head"><span>' + tr('Exceptions') + '</span></div><div class="keq-rows">' + exc.map(row).join('') + '</div></section>' : '') +
+				'<section class="keq-box"><div class="keq-head"><span>' + (exc.length ? tr('Following general rules') : tr('Local network devices')) + '</span></div>' +
+				'<div class="keq-rows">' + (reg.length ? reg.map(row).join('') : '<div class="keq-row" style="color:var(--muted)">' + tr('No active DHCP leases') + '</div>') + '</div></section>';
 		}
 
 		function filteredConnRows() {
 			var q = vm.connFilter.trim().toLowerCase();
 			return (vm.conns || []).filter(function(c) {
-				return !q || c.target.toLowerCase().indexOf(q) >= 0 || c.dev.toLowerCase().indexOf(q) >= 0 || c.rule.toLowerCase().indexOf(q) >= 0;
+				return !q || c.target.toLowerCase().indexOf(q) >= 0 || connDevice(c).toLowerCase().indexOf(q) >= 0 || serverLabel(c.rule).toLowerCase().indexOf(q) >= 0;
 			});
 		}
 
@@ -847,8 +862,8 @@ return view.extend({
 					'<span class="keq-tag" style="color:' + vi[1] + '">' + vi[0] + '</span>' +
 				'</div>' +
 				'<div style="display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:12px;color:var(--muted)">' +
-					'<span>' + esc(c.dev) + '</span>' +
-					'<span>· ' + esc(c.rule) + '</span>' +
+					'<span>' + esc(connDevice(c)) + '</span>' +
+					'<span>· ' + esc(serverLabel(c.rule)) + '</span>' +
 					'<span class="keq-mono">· ↓ ' + fmtBytes(c.dl, false) + '  ↑ ' + fmtBytes(c.ul, false) + '</span>' +
 					'<span class="keq-mono">· ' + esc(c.time) + '</span>' +
 				'</div>';
@@ -856,13 +871,13 @@ return view.extend({
 
 		function renderConnsCards() {
 			var V = {
-				proxy: ['ПРОКСИ', 'var(--pri)'],
-				direct: ['НАПРЯМУЮ', 'var(--green)'],
-				block: ['БЛОК', 'var(--red)']
+				proxy: [tr('PROXY'), 'var(--pri)'],
+				direct: [tr('DIRECT'), 'var(--green)'],
+				block: [tr('BLOCK'), 'var(--red)']
 			};
 			var rows = filteredConnRows();
 			if (!rows.length) {
-				return '<div data-empty="1" style="padding:24px;text-align:center;font-size:12.5px;color:var(--muted)">Нет активных соединений</div>';
+				return '<div data-empty="1" style="padding:24px;text-align:center;font-size:12.5px;color:var(--muted)">' + tr('No active connections') + '</div>';
 			}
 			return rows.map(function(c) {
 				var vi = V[c.v] || V.direct;
@@ -875,9 +890,9 @@ return view.extend({
 		function patchConnsList(listEl) {
 			if (!listEl) return;
 			var V = {
-				proxy: ['ПРОКСИ', 'var(--pri)'],
-				direct: ['НАПРЯМУЮ', 'var(--green)'],
-				block: ['БЛОК', 'var(--red)']
+				proxy: [tr('PROXY'), 'var(--pri)'],
+				direct: [tr('DIRECT'), 'var(--green)'],
+				block: [tr('BLOCK'), 'var(--red)']
 			};
 			var rows = filteredConnRows();
 			if (!rows.length) {
@@ -924,53 +939,63 @@ return view.extend({
 		}
 
 		function renderConns() {
-			return '<input id="keq-conn-in" type="text" value="' + esc(vm.connFilter) + '" placeholder="Фильтр по домену, устройству, правилу" class="keq-input" style="width:100%" />' +
+			return '<input id="keq-conn-in" type="text" value="' + esc(vm.connFilter) + '" placeholder="' + tr('Filter by domain, device or rule') + '" class="keq-input" style="width:100%" />' +
 				'<div id="keq-conns-list">' + renderConnsCards() + '</div>';
 		}
 
 		function renderSettings() {
 			var st = vm.data.state;
-			var directLabel = st.dnsDirect === 'dhcp' ? 'От провайдера' : st.dnsDirect;
+			var directLabel = st.dnsDirect === 'dhcp' ? tr('From ISP') : st.dnsDirect;
 			return '<section class="keq-box">' +
+				'<div class="keq-row">' +
+					'<label for="keq-language">' + tr('Language') + '</label>' +
+					'<select id="keq-language" class="keq-input">' +
+						[['auto', tr('Same as OpenWrt')], ['en', 'English'], ['ru', 'Русский']].map(function(option) {
+							return '<option value="' + option[0] + '"' + (option[0] === languageChoice ? ' selected' : '') + '>' + option[1] + '</option>';
+						}).join('') +
+					'</select>' +
+				'</div>' +
+			'</section>' +
+			'<section class="keq-box">' +
 				'<div class="keq-head"><span>DNS</span></div>' +
 				'<div class="keq-rows">' +
 					'<div class="keq-row">' +
-						'<span>DNS прокси</span>' +
+						'<span>' + tr('Proxy DNS') + '</span>' +
 						'<input id="keq-dns-proxy" type="text" value="' + esc(st.dnsProxy) + '" class="keq-input" style="width:240px" />' +
 					'</div>' +
 					'<div class="keq-row">' +
-						'<span>Прямой DNS</span>' +
+						'<span>' + tr('Direct DNS') + '</span>' +
 						'<button type="button" data-act="open-dns" class="keq-btn">' + esc(directLabel) + ' ▾</button>' +
 					'</div>' +
 					'<div class="keq-row">' +
-						'<span>Перехватывать DNS локальной сети</span>' +
+						'<span>' + tr('Intercept LAN DNS') + '</span>' +
 						'<button type="button" data-act="set-bool" data-key="hijackDns" data-val="' + (!st.hijackDns) + '" class="keq-switch ' + (st.hijackDns ? 'on' : '') + '"></button>' +
 					'</div>' +
 				'</div>' +
 			'</section>' +
 			'<section class="keq-box">' +
-				'<div class="keq-head"><span>Туннель</span></div>' +
+				'<div class="keq-head"><span>' + tr('Tunnel') + '</span></div>' +
 				'<div class="keq-rows">' +
 					'<div class="keq-row">' +
-						'<span>Блокировать трафик при обрыве (Kill switch)</span>' +
+						'<span>' + tr('Block traffic if the tunnel drops (Kill switch)') + '</span>' +
 						'<button type="button" data-act="set-bool" data-key="killswitch" data-val="' + (!st.killswitch) + '" class="keq-switch ' + (st.killswitch ? 'on' : '') + '"></button>' +
 					'</div>' +
 					'<div class="keq-row">' +
-						'<span>Маршрутизировать IPv6</span>' +
+						'<span>' + tr('Route IPv6') + '</span>' +
 						'<button type="button" data-act="set-bool" data-key="ipv6" data-val="' + (!st.ipv6) + '" class="keq-switch ' + (st.ipv6 ? 'on' : '') + '"></button>' +
 					'</div>' +
 				'</div>' +
 			'</section>' +
 			'<section class="keq-box">' +
 				'<div class="keq-head">' +
-					'<span>Системный журнал</span>' +
+					'<span>' + tr('System log') + '</span>' +
 					'<span class="keq-mono" style="font-weight:400;font-size:12px">xray-lite ' + esc(vm.data.coreVersion || '') + '</span>' +
 				'</div>' +
 				'<div style="padding:12px;display:flex;flex-direction:column;gap:10px">' +
-					'<pre id="keq-log-pre" class="keq-mono" style="margin:0;padding:10px;border-radius:4px;background:var(--ctrl);border:1px solid var(--border);color:var(--muted);font-size:12px;overflow-x:auto;max-height:260px">' + esc(vm.logsText) + '</pre>' +
+					'<pre id="keq-log-pre" class="keq-mono" style="margin:0;padding:10px;border-radius:4px;background:var(--ctrl);border:1px solid var(--border);color:var(--muted);font-size:12px;overflow-x:auto;max-height:260px">' + esc(vm.logsText == null ? tr('Loading…') : serverLabel(vm.logsText)) + '</pre>' +
 					'<div style="display:flex;justify-content:flex-end;gap:8px">' +
-						'<button type="button" data-act="refresh-logs" class="keq-btn">' + ICONS.refresh + '<span>Обновить</span></button>' +
-						'<button type="button" data-act="copy-logs" class="keq-btn">Скопировать журнал</button>' +
+						'<button type="button" data-act="refresh-logs" class="keq-btn">' + ICONS.refresh + '<span>' + tr('Refresh') + '</span></button>' +
+						'<button type="button" data-act="copy-logs" class="keq-btn">' + tr('Copy log') + '</button>' +
 					'</div>' +
 				'</div>' +
 			'</section>';
@@ -1041,10 +1066,10 @@ return view.extend({
 							var h = bodyEl.querySelector('#keq-rule-hint');
 							if (h) {
 								if (vm.ruleHint) {
-									var HOUT = { proxy: ['Прокси', 'var(--pri)'], direct: ['Напрямую', 'var(--green)'], block: ['Блок', 'var(--red)'] };
+									var HOUT = { proxy: [tr('Proxy'), 'var(--pri)'], direct: [tr('Direct'), 'var(--green)'], block: [tr('Block'), 'var(--red)'] };
 									var hi = HOUT[vm.ruleHint.verdict] || [vm.ruleHint.verdict, 'var(--txt)'];
 									h.style.display = '';
-									h.innerHTML = 'Уже покрыто маршрутом <span class="keq-mono">' + esc(vm.ruleHint.rule) + '</span> → <strong style="color:' + hi[1] + '">' + esc(hi[0]) + '</strong>';
+									h.innerHTML = tr('Already covered by') + ' <span class="keq-mono">' + esc(serverLabel(vm.ruleHint.rule)) + '</span> → <strong style="color:' + hi[1] + '">' + esc(hi[0]) + '</strong>';
 								} else {
 									h.style.display = 'none';
 								}
@@ -1087,6 +1112,21 @@ return view.extend({
 			}
 		}
 
+		root.addEventListener('change', function(ev) {
+			if (ev.target.id !== 'keq-language') return;
+			runRpc(callSetLanguage(ev.target.value).then(function(res) {
+				if (res && res.ok) {
+					languageChoice = res.language;
+					language = i18n.language(languageChoice, systemLanguage);
+					root.setAttribute('lang', language);
+				}
+				return res;
+			})).then(function() {
+				var select = bodyEl.querySelector('#keq-language');
+				if (select) select.focus();
+			});
+		});
+
 		root.addEventListener('click', function(ev) {
 			var tabBtn = ev.target.closest('[data-tab]');
 			if (tabBtn) {
@@ -1104,7 +1144,7 @@ return view.extend({
 						if (r && r.logs) {
 							vm.logsText = r.logs;
 							var pre = bodyEl.querySelector('#keq-log-pre');
-							if (pre) pre.textContent = vm.logsText;
+							if (pre) pre.textContent = serverLabel(vm.logsText);
 						}
 					});
 				}
@@ -1121,13 +1161,13 @@ return view.extend({
 				return;
 			}
 			if (act === 'open-add') {
-				openModal('Добавить',
+				openModal(tr('Add'),
 					'<div style="display:flex;flex-direction:column;gap:10px">' +
-						'<div style="font-size:12px;color:var(--muted)">По одной ссылке на строку, подписка либо конфиг целиком</div>' +
+						'<div style="font-size:12px;color:var(--muted)">' + tr('Enter one link per line, a subscription, or a full config') + '</div>' +
 						'<textarea id="keq-add-area" rows="4" class="keq-input" style="width:100%;height:auto;padding:8px 10px" placeholder="https://…"></textarea>' +
 						'<div style="display:flex;justify-content:flex-end;gap:8px">' +
-							'<button type="button" data-act="close-modal" class="keq-btn">Отмена</button>' +
-							'<button type="button" data-act="submit-add" class="keq-btn keq-btn-pri">Добавить</button>' +
+							'<button type="button" data-act="close-modal" class="keq-btn">' + tr('Cancel') + '</button>' +
+							'<button type="button" data-act="submit-add" class="keq-btn keq-btn-pri">' + tr('Add') + '</button>' +
 						'</div>' +
 					'</div>'
 				);
@@ -1223,15 +1263,15 @@ return view.extend({
 				callConnDetail(actEl.getAttribute('data-id')).then(function(c) {
 					if (!c || !c.target) return;
 					var srv = curServer();
-					var exitName = c.v === 'proxy' ? (srv ? srv.name : 'Прокси') : (c.v === 'direct' ? 'Напрямую' : 'Заблокировано');
+					var exitName = c.v === 'proxy' ? (srv ? srv.name : tr('Proxy')) : (c.v === 'direct' ? tr('Direct') : tr('Blocked'));
 					openModal(c.target,
 						'<div class="keq-box keq-rows" style="font-size:13px">' +
-							'<div class="keq-row"><span style="color:var(--muted)">Устройство</span><span style="font-weight:500">' + esc(c.dev) + '</span></div>' +
-							'<div class="keq-row"><span style="color:var(--muted)">Выход</span><span style="font-weight:500">' + esc(exitName) + '</span></div>' +
-							'<div class="keq-row"><span style="color:var(--muted)">Маршрут</span><span class="keq-mono">' + esc(c.rule) + '</span></div>' +
-							'<div class="keq-row"><span style="color:var(--muted)">IP назначения</span><span class="keq-mono">' + esc(c.ip || '—') + '</span></div>' +
-							'<div class="keq-row"><span style="color:var(--muted)">Списки</span><span class="keq-mono" style="font-size:12px">' + esc(c.lists || 'нет в базе') + '</span></div>' +
-							'<div class="keq-row"><span style="color:var(--muted)">Трафик</span><span class="keq-mono">↓ ' + fmtBytes(c.dl, false) + '  ↑ ' + fmtBytes(c.ul, false) + (c.cnt > 1 ? ' (×' + c.cnt + ')' : '') + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Device') + '</span><span style="font-weight:500">' + esc(connDevice(c)) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Outbound') + '</span><span style="font-weight:500">' + esc(exitName) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Route') + '</span><span class="keq-mono">' + esc(serverLabel(c.rule)) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Destination IP') + '</span><span class="keq-mono">' + esc(c.ip || '—') + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Lists') + '</span><span class="keq-mono" style="font-size:12px">' + esc(c.lists ? serverLabel(c.lists) : tr('Not in lists')) + '</span></div>' +
+							'<div class="keq-row"><span style="color:var(--muted)">' + tr('Traffic') + '</span><span class="keq-mono">↓ ' + fmtBytes(c.dl, false) + '  ↑ ' + fmtBytes(c.ul, false) + (c.cnt > 1 ? ' (×' + c.cnt + ')' : '') + '</span></div>' +
 						'</div>'
 					);
 				});
@@ -1239,12 +1279,12 @@ return view.extend({
 			}
 			if (act === 'open-dns') {
 				var opts = [
-					['dhcp', 'От провайдера'],
-					['77.88.8.8', '77.88.8.8 (Яндекс)'],
+					['dhcp', tr('From ISP')],
+					['77.88.8.8', tr('77.88.8.8 (Yandex)')],
 					['1.1.1.1', '1.1.1.1 (Cloudflare)'],
 					['9.9.9.9', '9.9.9.9 (Quad9)']
 				];
-				openModal('Прямой DNS',
+				openModal(tr('Direct DNS'),
 					'<div class="keq-box keq-rows">' +
 						opts.map(function(o) {
 							var sel = vm.data.state.dnsDirect === o[0];
@@ -1283,15 +1323,15 @@ return view.extend({
 					if (r && r.logs) {
 						vm.logsText = r.logs;
 						var pre = bodyEl.querySelector('#keq-log-pre');
-						if (pre) pre.textContent = vm.logsText;
+						if (pre) pre.textContent = serverLabel(vm.logsText);
 					}
 				});
 				return;
 			}
 			if (act === 'copy-logs') {
-				copyTextFallback(vm.logsText || '').then(function() {
-					actEl.textContent = 'Скопировано';
-					setTimeout(function() { actEl.textContent = 'Скопировать журнал'; }, 1400);
+				copyTextFallback(serverLabel(vm.logsText || '')).then(function() {
+					actEl.textContent = tr('Copied');
+					setTimeout(function() { actEl.textContent = tr('Copy log'); }, 1400);
 				});
 			}
 		});
