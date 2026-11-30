@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-DEFAULT_VER="0.1.2"
+DEFAULT_VER="0.1.3"
 [ -f "$ROOT/VERSION" ] && DEFAULT_VER="$(tr -d ' \r\n' < "$ROOT/VERSION")"
 VERSION="${VERSION:-$DEFAULT_VER}"
 ARCHS="${*:-arm64 armv7 mipsle mips amd64}"

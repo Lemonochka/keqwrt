@@ -11,16 +11,16 @@ bash openwrt/build-packages.sh
 ```
 
 Готовые артефакты складываются в `dist/`:
-- `keqwrt-0.1.2-<arch>.apk`: единый пакет для OpenWrt 25.12+ (`apk add --allow-untrusted` или загрузка через `System -> Software -> Upload Package`);
-- `luci-app-keqwrt_0.1.2_all.ipk` и `keqwrt-core_0.1.2_<arch>.ipk`: пакеты для OpenWrt 22.03, 23.05 и 24.10 (`opkg`);
-- `keqwrt-0.1.2-<arch>.tar.gz` и `install.sh`: универсальный комплект под оба пакетных менеджера (`arm64`, `armv7`, `mipsle`, `mips`, `amd64`).
+- `keqwrt-0.1.3-<arch>.apk`: единый пакет для OpenWrt 25.12+ (`apk add --allow-untrusted` или загрузка через `System -> Software -> Upload Package`);
+- `luci-app-keqwrt_0.1.3_all.ipk` и `keqwrt-core_0.1.3_<arch>.ipk`: пакеты для OpenWrt 22.03, 23.05 и 24.10 (`opkg`);
+- `keqwrt-0.1.3-<arch>.tar.gz` и `install.sh`: универсальный комплект под оба пакетных менеджера (`arm64`, `armv7`, `mipsle`, `mips`, `amd64`).
 
 ## Установка на живой роутер
 
 Скопируйте `install.sh` и архив своей архитектуры (или положите папку `dist/` на локальный HTTP-сервер) на роутер в `/tmp`:
 
 ```sh
-scp -O dist/install.sh dist/keqwrt-0.1.2-arm64.tar.gz root@192.168.1.1:/tmp/
+scp -O dist/install.sh dist/keqwrt-0.1.3-arm64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 ```
 
@@ -39,11 +39,11 @@ ssh root@192.168.1.1 'sh /tmp/uninstall.sh'
 
 ## Вшивание сразу в готовую прошивку (OpenWrt ImageBuilder)
 
-Распакуйте `keqwrt-0.1.2-<arch>.tar.gz` в каталог `files/` официального OpenWrt ImageBuilder и соберите образ с нужными системными пакетами:
+Распакуйте `keqwrt-0.1.3-<arch>.tar.gz` в каталог `files/` официального OpenWrt ImageBuilder и соберите образ с нужными системными пакетами:
 
 ```bash
 mkdir -p files
-tar -xzf dist/keqwrt-0.1.2-arm64.tar.gz -C files
+tar -xzf dist/keqwrt-0.1.3-arm64.tar.gz -C files
 make image PROFILE="<модель_роутера>" \
   PACKAGES="luci ca-bundle kmod-loop kmod-nft-tproxy kmod-nft-socket" \
   FILES="files/"

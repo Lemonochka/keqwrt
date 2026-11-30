@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 )
 
-const clientUserAgent = "keqwrt/0.1.2 (Xray)"
+const clientUserAgent = "keqwrt/0.1.3 (Xray)"
 
 func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 	raw = strings.TrimSpace(raw)
