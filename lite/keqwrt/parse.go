@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 )
 
+const clientUserAgent = "keqwrt/0.1.2 (Xray)"
+
 func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -684,7 +686,7 @@ func readURLWithFallback(rawURL string, timeout time.Duration, read func(io.Read
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "keqwrt/0.1 (Xray)")
+	req.Header.Set("User-Agent", clientUserAgent)
 	resp, err := client.Do(req)
 	if err == nil {
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {

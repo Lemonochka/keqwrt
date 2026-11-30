@@ -808,7 +808,7 @@ func (rt *DaemonRuntime) handleTunnelFetch(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	req.Header.Set("User-Agent", "keqwrt/0.1 (Xray)")
+	req.Header.Set("User-Agent", clientUserAgent)
 	resp, err := cli.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
