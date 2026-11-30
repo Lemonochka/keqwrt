@@ -17,10 +17,10 @@ SOCK_PATH=/var/run/keqwrt/ctl.sock
 FW_SCRIPT=/usr/libexec/keqwrt/firewall.sh
 
 find_sqfs() {
-	if [ -f "$SQFS_FLASH" ]; then
-		echo "$SQFS_FLASH"
-	elif [ -f "$SQFS_TMP" ]; then
+	if [ -f "$SQFS_TMP" ]; then
 		echo "$SQFS_TMP"
+	elif [ -f "$SQFS_FLASH" ]; then
+		echo "$SQFS_FLASH"
 	else
 		echo ""
 	fi

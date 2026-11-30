@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 
 	clog "github.com/xtls/xray-core/common/log"
@@ -19,16 +20,23 @@ type quietLogHandler struct{}
 func (quietLogHandler) Handle(clog.Message)     {}
 func (quietLogHandler) Severity() clog.Severity { return clog.Severity_Unknown }
 
-type FullViewResponse struct {
+type overviewData struct {
 	State       *State      `json:"state"`
-	Live        LiveStatus  `json:"live"`
 	Devices     []LANDevice `json:"devices"`
 	CoreVersion string      `json:"coreVersion"`
 	PingRev     int64       `json:"pingRev"`
 	Pinging     bool        `json:"pinging"`
 }
 
+type FullViewResponse struct {
+	overviewData
+	Live LiveStatus `json:"live"`
+}
+
 func RunCLI(args []string) int {
+	if total := systemMemoryBytes(); total > 0 && total <= 96<<20 && debug.SetMemoryLimit(-1) > 20<<20 {
+		debug.SetMemoryLimit(20 << 20)
+	}
 	// Prevent geodata debug logs from polluting stdout JSON read by rpcd.
 	clog.RegisterHandler(quietLogHandler{})
 	if os.Getenv("SSL_CERT_DIR") == "" {
@@ -261,12 +269,14 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			return FullViewResponse{}, err
 		}
 		return FullViewResponse{
-			State:       cur,
-			Live:        QueryDaemonStatus(sockPath),
-			Devices:     DiscoverLANDevices(cur),
-			CoreVersion: core.Version(),
-			PingRev:     rev,
-			Pinging:     pinging,
+			overviewData: overviewData{
+				State:       cur,
+				Devices:     DiscoverLANDevices(cur),
+				CoreVersion: core.Version(),
+				PingRev:     rev,
+				Pinging:     pinging,
+			},
+			Live: QueryDaemonStatus(sockPath),
 		}, nil
 	}
 
@@ -675,7 +685,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		}
 		if pid == "ads" || pid == "p_ads" {
 			if boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
-				ensureAdsListFetched(listsDir, stCheck)
+				ensureAdsListFetched(listsDir)
 			}
 		}
 		var vpnOn bool
@@ -707,7 +717,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		}
 		if id == "ads" || id == "p_ads" {
 			if boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
-				ensureAdsListFetched(listsDir, stCheck)
+				ensureAdsListFetched(listsDir)
 			}
 		}
 		var vpnOn bool
@@ -946,20 +956,13 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 	}
 }
 
-func ensureAdsListFetched(listsDir string, st *State) {
+func ensureAdsListFetched(listsDir string) {
 	effDir := EffectiveListsDir(listsDir)
 	p := effDir + "/ads.dat"
 	if info, err := os.Stat(p); err == nil && info.Size() > 1024 {
 		return
 	}
-	stCopy := *st
-	stCopy.Routes = append([]RouteEntry(nil), st.Routes...)
-	for i := range stCopy.Routes {
-		if stCopy.Routes[i].PresetID == "ads" {
-			stCopy.Routes[i].On = true
-		}
-	}
-	_ = UpdateMicroLists(listsDir, &stCopy)
+	_ = refreshAdsList(effDir)
 }
 
 func moveRouteInSection(st *State, id, dir, beforeID string) {

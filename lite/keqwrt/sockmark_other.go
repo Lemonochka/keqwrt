@@ -9,6 +9,10 @@ import (
 
 var inProcStateMu sync.Mutex
 
+func systemMemoryBytes() uint64 {
+	return 0
+}
+
 func setSocketMarkRaw(_ syscall.RawConn, _ int) error {
 	return nil
 }

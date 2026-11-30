@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -202,40 +203,47 @@ func UpdateMicroLists(dir string, st *State) error {
 	}
 	var firstErr error
 	if st == nil || st.PresetOn("refilter") {
-		if b, _, err := fetchURLWithFallback(RefilterDomainsURL, 20*time.Second); err == nil {
-			rules := parsePlainDomainLines(b, false)
+		if rules, err := fetchPlainList(RefilterDomainsURL, func(r io.Reader) ([]string, error) {
+			return parsePlainDomainLines(r, false)
+		}); err == nil {
 			if len(rules) > 50 {
 				_ = writeGeoSiteMap(filepath.Join(dir, "refilter.dat"), map[string][]string{"REFILTER": rules})
 			}
 		} else if firstErr == nil {
 			firstErr = fmt.Errorf("Re-filter domains: %w", err)
 		}
-		if b, _, err := fetchURLWithFallback(RefilterIPsURL, 20*time.Second); err == nil {
-			cidrs := parsePlainCIDRLines(b)
+		if cidrs, err := fetchPlainList(RefilterIPsURL, parsePlainCIDRLines); err == nil {
 			if len(cidrs) > 10 {
 				_ = writeGeoIPMap(filepath.Join(dir, "refilter-ip.dat"), map[string][]string{"REFILTER": cidrs})
 			}
 		}
 	}
 	if st == nil || st.PresetOn("ru") {
-		if b, _, err := fetchURLWithFallback(RuIPsURL, 20*time.Second); err == nil {
-			cidrs := parsePlainCIDRLines(b)
+		if cidrs, err := fetchPlainList(RuIPsURL, parsePlainCIDRLines); err == nil {
 			if len(cidrs) > 50 {
 				_ = writeGeoIPMap(filepath.Join(dir, "ru-ip.dat"), map[string][]string{"RU": cidrs})
 			}
 		}
 	}
 	if st != nil && st.PresetOn("ads") {
-		if b, _, err := fetchURLWithFallback(AdsDomainsURL, 20*time.Second); err == nil {
-			rules := parsePlainDomainLines(b, true)
-			if len(rules) > 50 {
-				_ = writeGeoSiteMap(filepath.Join(dir, "ads.dat"), map[string][]string{"ADS": rules})
-			}
-		} else if firstErr == nil {
+		if err := refreshAdsList(dir); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("Ads list: %w", err)
 		}
 	}
 	return firstErr
+}
+
+func refreshAdsList(dir string) error {
+	if err := EnsureListsDir(dir); err != nil {
+		return err
+	}
+	rules, err := fetchPlainList(AdsDomainsURL, func(r io.Reader) ([]string, error) {
+		return parsePlainDomainLines(r, true)
+	})
+	if err != nil || len(rules) <= 50 {
+		return err
+	}
+	return writeGeoSiteMap(filepath.Join(dir, "ads.dat"), map[string][]string{"ADS": rules})
 }
 
 // EnsureGeoSiteCode fetches a single community geosite category on-demand if missing from geosite.dat.
@@ -339,10 +347,20 @@ func parseCommunityDataFile(b []byte, depth int) []string {
 	return out
 }
 
-func parsePlainDomainLines(b []byte, hostsFormat bool) []string {
+func fetchPlainList(rawURL string, parse func(io.Reader) ([]string, error)) ([]string, error) {
+	var rules []string
+	_, err := readURLWithFallback(rawURL, 20*time.Second, func(r io.Reader) error {
+		var err error
+		rules, err = parse(r)
+		return err
+	})
+	return rules, err
+}
+
+func parsePlainDomainLines(r io.Reader, hostsFormat bool) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
@@ -371,12 +389,12 @@ func parsePlainDomainLines(b []byte, hostsFormat bool) []string {
 			out = append(out, r)
 		}
 	}
-	return out
+	return out, sc.Err()
 }
 
-func parsePlainCIDRLines(b []byte) []string {
+func parsePlainCIDRLines(r io.Reader) ([]string, error) {
 	var out []string
-	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
@@ -395,7 +413,7 @@ func parsePlainCIDRLines(b []byte) []string {
 			}
 		}
 	}
-	return out
+	return out, sc.Err()
 }
 
 func writeGeoSiteMap(path string, entries map[string][]string) error {
@@ -504,6 +522,11 @@ func writeGeoIPMap(path string, entries map[string][]string) error {
 
 // CheckDomainMatch returns the first user rule or preset matching a domain/IP query.
 func CheckDomainMatch(st *State, listsDir, query string) (matchedRule, verdict string) {
+	st.normalize()
+	return checkDomainMatch(st, listsDir, query)
+}
+
+func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict string) {
 	query = strings.ToLower(strings.TrimSpace(query))
 	if query == "" {
 		return "", ""
@@ -519,7 +542,6 @@ func CheckDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 		parsedIP = xnet.IP(addr.AsSlice())
 	}
 
-	st.normalize()
 	for _, rt := range st.Routes {
 		if !rt.On {
 			continue

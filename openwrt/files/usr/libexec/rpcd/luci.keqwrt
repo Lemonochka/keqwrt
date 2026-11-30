@@ -15,7 +15,7 @@ daemon_alive() {
 ensure_bin() {
 	[ -x "$XRAY_BIN" ] && return 0
 	FOUND_IMG=""
-	for img in /usr/share/keqwrt/xray.sqfs /tmp/keqwrt/xray.sqfs; do
+	for img in /tmp/keqwrt/xray.sqfs /usr/share/keqwrt/xray.sqfs; do
 		if [ -f "$img" ]; then
 			FOUND_IMG="$img"
 			modprobe loop 2>/dev/null || true
@@ -68,9 +68,14 @@ EOF
 		if [ "$2" = "get_overview" ] && daemon_alive && [ -f "$RUN_DIR/overview.json" ]; then
 			if [ ! -f "$STATE_FILE" ] || [ "$RUN_DIR/overview.json" -nt "$STATE_FILE" ]; then
 				if [ ! -f "$RUN_DIR/pings.json" ] || [ "$RUN_DIR/overview.json" -nt "$RUN_DIR/pings.json" ]; then
-					cat >/dev/null
-					cat "$RUN_DIR/overview.json"
-					exit 0
+					if live=$(jsonfilter -q -i "$RUN_DIR/poll.json" -e '@.live') && [ -n "$live" ]; then
+						if (
+							exec 3< "$RUN_DIR/overview.json" || exit 1
+							cat >/dev/null
+							printf '{"live":%s,' "$live"
+							tail -c +2 <&3
+						); then exit 0; fi
+					fi
 				fi
 			fi
 		fi

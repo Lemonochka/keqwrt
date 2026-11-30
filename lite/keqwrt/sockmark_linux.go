@@ -11,6 +11,14 @@ import (
 
 var inProcStateMu sync.Mutex
 
+func systemMemoryBytes() uint64 {
+	var info syscall.Sysinfo_t
+	if syscall.Sysinfo(&info) != nil {
+		return 0
+	}
+	return uint64(info.Totalram) * uint64(info.Unit)
+}
+
 func setSocketMarkRaw(c syscall.RawConn, mark int) error {
 	var sysErr error
 	if err := c.Control(func(fd uintptr) {

@@ -51,17 +51,18 @@ install_deps
 
 TARBALL="keqwrt-${VER}-${ARCH}.tar.gz"
 TMP_TAR="/tmp/${TARBALL}"
+ARCHIVE="$TMP_TAR"
 
 if [ -n "$SRC" ] && [ -f "${SRC}/${TARBALL}" ]; then
-	[ "${SRC}/${TARBALL}" = "$TMP_TAR" ] || cp "${SRC}/${TARBALL}" "$TMP_TAR"
+	ARCHIVE="${SRC}/${TARBALL}"
 elif [ -n "$SRC" ] && [ -f "$SRC" ]; then
-	[ "$SRC" = "$TMP_TAR" ] || cp "$SRC" "$TMP_TAR"
+	ARCHIVE="$SRC"
 elif [ -f "${SCRIPT_DIR}/${TARBALL}" ]; then
-	[ "${SCRIPT_DIR}/${TARBALL}" = "$TMP_TAR" ] || cp "${SCRIPT_DIR}/${TARBALL}" "$TMP_TAR"
+	ARCHIVE="${SCRIPT_DIR}/${TARBALL}"
 elif [ -f "/tmp/${TARBALL}" ]; then
 	:
 elif [ -f "./${TARBALL}" ]; then
-	cp "./${TARBALL}" "$TMP_TAR"
+	ARCHIVE="./${TARBALL}"
 elif [ -n "$SRC" ]; then
 	URL="${SRC%/}/${TARBALL}"
 	echo "Downloading ${URL}..."
@@ -74,6 +75,12 @@ else
 	echo "Archive ${TARBALL} not found in ${SCRIPT_DIR} or /tmp" >&2
 	exit 1
 fi
+
+CORE_MEMBER=$(tar -tzf "$ARCHIVE" | awk '/^(\.\/)?usr\/share\/keqwrt\/xray\.sqfs$/ {print}')
+[ -n "$CORE_MEMBER" ] || { echo "Archive has no xray.sqfs image" >&2; exit 1; }
+CORE_BYTES=$(tar -xOzf "$ARCHIVE" "$CORE_MEMBER" | wc -c)
+[ "$CORE_BYTES" -gt 0 ] || { echo "Archive has an empty xray.sqfs image" >&2; exit 1; }
+NEED_KB=$(( (CORE_BYTES + 1023) / 1024 + 256 ))
 
 WAS_ENABLED=0
 if [ -x /etc/init.d/keqwrt ] && /etc/init.d/keqwrt enabled >/dev/null 2>&1; then
@@ -96,19 +103,28 @@ if grep -q "/run/keqwrt/core squashfs " /proc/mounts 2>/dev/null; then
 	exit 1
 fi
 
-# Check available flash space on /overlay (or /); use /tmp for xray.sqfs if flash < 6 MB.
+# Include room for the LuCI files and overlay metadata.
 FREE_KB=$(df -k /usr/share 2>/dev/null | awk 'NR==2 {print $4}')
-if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 6144 ]; then
-	echo "Low flash space (${FREE_KB} KB): placing UI on flash and xray.sqfs in /tmp/keqwrt"
-	mkdir -p /tmp/keqwrt_unpack /tmp/keqwrt
-	tar -xzf "$TMP_TAR" -C /tmp/keqwrt_unpack
-	mv /tmp/keqwrt_unpack/usr/share/keqwrt/xray.sqfs /tmp/keqwrt/xray.sqfs
-	cp -a /tmp/keqwrt_unpack/. /
-	rm -rf /tmp/keqwrt_unpack
-else
-	tar -xzf "$TMP_TAR" -C /
+FLASH_CORE=/usr/share/keqwrt/xray.sqfs
+if [ -n "$FREE_KB" ] && [ -f "$FLASH_CORE" ]; then
+	if [ -f "/overlay/upper$FLASH_CORE" ] || [ ! -f "/rom$FLASH_CORE" ]; then
+		OLD_KB=$(du -k "$FLASH_CORE" | awk 'NR==1 {print $1}')
+		FREE_KB=$(( FREE_KB + OLD_KB ))
+	fi
 fi
-rm -f "$TMP_TAR"
+if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt "$NEED_KB" ]; then
+	echo "Low flash space (${FREE_KB} KB, ${NEED_KB} KB needed): storing xray.sqfs in RAM until reboot"
+	UNPACK_DIR=$(mktemp -d /tmp/keqwrt_unpack.XXXXXX)
+	trap 'rm -rf "$UNPACK_DIR"' EXIT
+	mkdir -p /tmp/keqwrt
+	tar -xzf "$ARCHIVE" -C "$UNPACK_DIR"
+	mv "$UNPACK_DIR/usr/share/keqwrt/xray.sqfs" /tmp/keqwrt/xray.sqfs
+	cp -a "$UNPACK_DIR/." /
+else
+	tar -xzf "$ARCHIVE" -C /
+	rm -f /tmp/keqwrt/xray.sqfs
+fi
+[ "$ARCHIVE" != "$TMP_TAR" ] || rm -f "$TMP_TAR"
 
 chmod 0755 /etc/init.d/keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/rpcd/luci.keqwrt
 [ -x /etc/uci-defaults/99-keqwrt ] && /etc/uci-defaults/99-keqwrt && rm -f /etc/uci-defaults/99-keqwrt

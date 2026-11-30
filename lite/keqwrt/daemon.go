@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,9 +96,16 @@ type DaemonRuntime struct {
 	devList    []LANDevice
 	devMap     map[string]string
 	devFetched time.Time
+
+	overviewMu      sync.Mutex
+	overviewState   *State
+	overviewPings   *PingsCache
+	overviewDevices []LANDevice
+	overviewPinging bool
 }
 
 var memReclaimRunning atomic.Bool
+var emptyPings PingsCache
 
 // Two GC passes drop sync.Pool victim caches (32 KB / 128 KB buffers) before returning pages to Linux.
 func releaseIdleMemory() {
@@ -198,7 +206,8 @@ func (rt *DaemonRuntime) cachedState() *State {
 	defer rt.stateMu.Unlock()
 
 	info, err := os.Stat(rt.statePath)
-	if err == nil && rt.lastState != nil && info.ModTime().Equal(rt.stateMtime) && info.Size() == rt.stateSize {
+	if rt.lastState != nil && ((info != nil && info.ModTime().Equal(rt.stateMtime) && info.Size() == rt.stateSize) ||
+		(os.IsNotExist(err) && rt.stateMtime.IsZero())) {
 		return rt.lastState
 	}
 	st, lerr := LoadState(rt.statePath)
@@ -209,6 +218,7 @@ func (rt *DaemonRuntime) cachedState() *State {
 		return DefaultState()
 	}
 	rt.lastState = st
+	rt.stateMtime, rt.stateSize = time.Time{}, 0
 	if info != nil {
 		rt.stateMtime = info.ModTime()
 		rt.stateSize = info.Size()
@@ -223,7 +233,8 @@ func (rt *DaemonRuntime) cachedPings() *PingsCache {
 	p := pingsCachePath(rt.sockPath)
 	info, err := os.Stat(p)
 	if err != nil {
-		return &PingsCache{Nodes: map[string]NodePingSnap{}}
+		rt.lastPings = nil
+		return &emptyPings
 	}
 	if rt.lastPings != nil && info.ModTime().Equal(rt.pingsMtime) && info.Size() == rt.pingsSize {
 		return rt.lastPings
@@ -355,30 +366,24 @@ func (rt *DaemonRuntime) writePollSnapshot() {
 
 func cloneStateWithPings(base *State, pc *PingsCache) *State {
 	cp := *base
-	if len(base.Subs) > 0 {
-		cp.Subs = make([]Subscription, len(base.Subs))
-		copy(cp.Subs, base.Subs)
-		if pc != nil && len(pc.Nodes) > 0 {
-			for si := range cp.Subs {
-				if len(cp.Subs[si].Servers) == 0 {
-					continue
-				}
-				srvs := make([]ServerNode, len(cp.Subs[si].Servers))
-				copy(srvs, cp.Subs[si].Servers)
-				for ni := range srvs {
-					if snap, ok := pc.Nodes[srvs[ni].ID]; ok {
-						if snap.Ping != nil {
-							v := *snap.Ping
-							srvs[ni].Ping = &v
-						} else {
-							srvs[ni].Ping = nil
-						}
-						srvs[ni].Dead = snap.Dead
-						srvs[ni].FailCount = snap.FailCount
-					}
-				}
-				cp.Subs[si].Servers = srvs
+	if pc == nil || len(pc.Nodes) == 0 {
+		return &cp
+	}
+	cp.Subs = slices.Clone(base.Subs)
+	for si, sub := range base.Subs {
+		var servers []ServerNode
+		for ni, node := range sub.Servers {
+			snap, ok := pc.Nodes[node.ID]
+			if !ok {
+				continue
 			}
+			if servers == nil {
+				servers = slices.Clone(sub.Servers)
+				cp.Subs[si].Servers = servers
+			}
+			servers[ni].Ping = snap.Ping
+			servers[ni].Dead = snap.Dead
+			servers[ni].FailCount = snap.FailCount
 		}
 	}
 	return &cp
@@ -390,26 +395,34 @@ func (rt *DaemonRuntime) writeOverviewSnapshot() {
 		return
 	default:
 	}
+	rt.overviewMu.Lock()
+	defer rt.overviewMu.Unlock()
 	base := rt.cachedState()
 	pc := rt.cachedPings()
 	devs, _ := rt.cachedDevices(base)
-	st := cloneStateWithPings(base, pc)
-	payload := FullViewResponse{
-		State:       st,
-		Live:        rt.liveStatusSnapshot(),
+	pinging := pc.Pinging || rt.pingRunning.Load()
+	out := filepath.Join(filepath.Dir(rt.sockPath), "overview.json")
+	if base == rt.overviewState && pc == rt.overviewPings && pinging == rt.overviewPinging && slices.Equal(devs, rt.overviewDevices) {
+		if _, err := os.Stat(out); err == nil {
+			return
+		}
+	}
+	b, err := json.Marshal(overviewData{
+		State:       cloneStateWithPings(base, pc),
 		Devices:     devs,
 		CoreVersion: core.Version(),
 		PingRev:     pc.Rev,
-		Pinging:     pc.Pinging || rt.pingRunning.Load(),
-	}
-	b, err := json.Marshal(payload)
+		Pinging:     pinging,
+	})
 	if err != nil {
 		return
 	}
-	out := filepath.Join(filepath.Dir(rt.sockPath), "overview.json")
 	tmp := out + ".tmp"
-	if os.WriteFile(tmp, append(b, '\n'), 0644) == nil {
-		_ = os.Rename(tmp, out)
+	if os.WriteFile(tmp, b, 0600) == nil && os.Rename(tmp, out) == nil {
+		rt.overviewState = base
+		rt.overviewPings = pc
+		rt.overviewDevices = devs
+		rt.overviewPinging = pinging
 	}
 }
 
@@ -586,7 +599,7 @@ func (rt *DaemonRuntime) handleReload(w http.ResponseWriter, r *http.Request) {
 func (rt *DaemonRuntime) handleCheckDomain(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	st := rt.cachedState()
-	rule, verdict := CheckDomainMatch(st, rt.listsDir, q)
+	rule, verdict := checkDomainMatch(st, rt.listsDir, q)
 	writeJSON(w, map[string]string{"rule": rule, "verdict": verdict})
 }
 
@@ -953,15 +966,14 @@ func RequestDaemonAsyncPing(sockPath, subID string) bool {
 	return resp.StatusCode == 200
 }
 
-func fetchViaDaemonTunnel(rawURL string) ([]byte, http.Header, error) {
+func fetchViaDaemonTunnel(rawURL string) (*http.Response, error) {
 	resp, err := unixHTTPClient(DefaultControlSck, 16*time.Second).Get("http://unix/fetch?url=" + url.QueryEscape(rawURL))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return nil, nil, fmt.Errorf("tunnel HTTP %d", resp.StatusCode)
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("tunnel HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return b, resp.Header, err
+	return resp, nil
 }

@@ -2,6 +2,7 @@ package keqwrt
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -223,8 +224,14 @@ func TestHotReloadAndRAMSnapshotsWithoutStateChurn(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(shortDir, "poll.json")); err != nil {
 		t.Fatalf("expected poll.json snapshot in run dir: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(shortDir, "overview.json")); err != nil {
+	overviewPath := filepath.Join(shortDir, "overview.json")
+	overviewBefore, err := os.Stat(overviewPath)
+	if err != nil {
 		t.Fatalf("expected overview.json snapshot in run dir: %v", err)
+	}
+	rt.writeOverviewSnapshot()
+	if info, err := os.Stat(overviewPath); err != nil || !os.SameFile(overviewBefore, info) {
+		t.Fatalf("unchanged overview was rewritten: %v", err)
 	}
 
 	// 2. Adding a rule hot-reloads the running daemon and answers check_domain over socket
@@ -257,6 +264,18 @@ func TestHotReloadAndRAMSnapshotsWithoutStateChurn(t *testing.T) {
 	full := fullAny.(FullViewResponse)
 	if full.State.Subs[0].Servers[0].Ping == nil || *full.State.Subs[0].Servers[0].Ping != 42 {
 		t.Fatalf("expected RAM ping 42ms merged into overview, got %+v", full.State.Subs[0].Servers[0].Ping)
+	}
+	rt.writeOverviewSnapshot()
+	rawOverview, err := os.ReadFile(overviewPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overview overviewData
+	if err := json.Unmarshal(rawOverview, &overview); err != nil {
+		t.Fatal(err)
+	}
+	if ping := overview.State.Subs[0].Servers[0].Ping; ping == nil || *ping != 42 {
+		t.Fatalf("overview did not refresh after ping update: %v", ping)
 	}
 
 	// 4. Concurrent ModifyState calls serialize cleanly without losing updates

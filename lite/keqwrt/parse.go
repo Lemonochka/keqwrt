@@ -666,32 +666,46 @@ func FetchSubscription(subURL string, existingID string) (Subscription, error) {
 }
 
 func fetchURLWithFallback(rawURL string, timeout time.Duration) ([]byte, http.Header, error) {
-	client := &http.Client{Timeout: timeout}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	var body []byte
+	header, err := readURLWithFallback(rawURL, timeout, func(r io.Reader) error {
+		var err error
+		body, err = io.ReadAll(r)
+		return err
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	return body, header, nil
+}
+
+func readURLWithFallback(rawURL string, timeout time.Duration, read func(io.Reader) error) (http.Header, error) {
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", "keqwrt/0.1 (Xray)")
 	resp, err := client.Do(req)
-	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		defer resp.Body.Close()
-		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if rerr == nil {
-			return b, resp.Header, nil
-		}
-		err = rerr
-	} else if resp != nil {
-		resp.Body.Close()
-		if err == nil {
+	if err == nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			err = read(io.LimitReader(resp.Body, 4<<20))
+		} else {
 			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		_ = resp.Body.Close()
+		if err == nil {
+			return resp.Header, nil
 		}
 	}
 
 	// Direct failed (likely ISP block): retry via running xray-lite control socket.
-	if b, hdr, perr := fetchViaDaemonTunnel(rawURL); perr == nil {
-		return b, hdr, nil
+	if resp, perr := fetchViaDaemonTunnel(rawURL); perr == nil {
+		defer resp.Body.Close()
+		if perr = read(io.LimitReader(resp.Body, 4<<20)); perr == nil {
+			return resp.Header, nil
+		}
 	}
-	return nil, nil, err
+	return nil, err
 }
 
 func decodeProfileTitle(v string) string {
