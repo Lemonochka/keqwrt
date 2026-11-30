@@ -626,15 +626,23 @@ func parseWGIni(raw, fallbackName string) (ServerNode, error) {
 	return srv, nil
 }
 
-// FetchSubscription pulls a subscription directly first, falling back to running tunnel if blocked.
-func FetchSubscription(subURL string, existingID string) (Subscription, error) {
-	body, hdr, err := fetchURLWithFallback(subURL, 12*time.Second)
+func fetchSubscription(subURL, existingID, statePath, sockPath string, identity subscriptionHWID) (Subscription, error) {
+	hwid, err := identity.resolve(statePath)
+	if err != nil {
+		return Subscription{}, err
+	}
+	body, hdr, err := fetchURLWithFallback(subURL, 12*time.Second, &subscriptionFetch{
+		hwid: hwid, model: identity.Model, sockPath: sockPath,
+	})
 	if err != nil {
 		return Subscription{}, err
 	}
 	_, servers, err := ParseInput(string(body))
 	if err != nil {
 		return Subscription{}, err
+	}
+	if len(servers) == 0 {
+		return Subscription{}, errors.New("The subscription returned no servers.")
 	}
 
 	id := existingID
@@ -658,6 +666,7 @@ func FetchSubscription(subURL string, existingID string) (Subscription, error) {
 		ID:        id,
 		Name:      name,
 		URL:       subURL,
+		HWID:      identity,
 		UsedBytes: used,
 		Total:     total,
 		Expire:    exp,
@@ -667,9 +676,15 @@ func FetchSubscription(subURL string, existingID string) (Subscription, error) {
 	}, nil
 }
 
-func fetchURLWithFallback(rawURL string, timeout time.Duration) ([]byte, http.Header, error) {
+type subscriptionFetch struct {
+	hwid     string
+	model    string
+	sockPath string
+}
+
+func fetchURLWithFallback(rawURL string, timeout time.Duration, subscription *subscriptionFetch) ([]byte, http.Header, error) {
 	var body []byte
-	header, err := readURLWithFallback(rawURL, timeout, func(r io.Reader) error {
+	header, err := readURLWithFallback(rawURL, timeout, subscription, func(r io.Reader) error {
 		var err error
 		body, err = io.ReadAll(r)
 		return err
@@ -680,31 +695,43 @@ func fetchURLWithFallback(rawURL string, timeout time.Duration) ([]byte, http.He
 	return body, header, nil
 }
 
-func readURLWithFallback(rawURL string, timeout time.Duration, read func(io.Reader) error) (http.Header, error) {
+func readURLWithFallback(rawURL string, timeout time.Duration, subscription *subscriptionFetch, read func(io.Reader) error) (http.Header, error) {
 	client := &http.Client{Timeout: timeout}
 	req, err := http.NewRequest("GET", rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", clientUserAgent)
+	if subscription != nil {
+		setSubscriptionHeaders(req, subscription.hwid, subscription.model)
+		client.CheckRedirect = checkFetchRedirect
+	}
+	readResponse := func(resp *http.Response) (http.Header, error) {
+		defer resp.Body.Close()
+		if subscription != nil {
+			if err := subscriptionHWIDError(resp.Header); err != nil {
+				return resp.Header, err
+			}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return resp.Header, read(io.LimitReader(resp.Body, 4<<20))
+	}
 	resp, err := client.Do(req)
 	if err == nil {
-		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-			err = read(io.LimitReader(resp.Body, 4<<20))
-		} else {
-			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		header, readErr := readResponse(resp)
+		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit {
+			return header, readErr
 		}
-		_ = resp.Body.Close()
-		if err == nil {
-			return resp.Header, nil
-		}
+		err = readErr
 	}
 
 	// Direct failed (likely ISP block): retry via running xray-lite control socket.
-	if resp, perr := fetchViaDaemonTunnel(rawURL); perr == nil {
-		defer resp.Body.Close()
-		if perr = read(io.LimitReader(resp.Body, 4<<20)); perr == nil {
-			return resp.Header, nil
+	if resp, perr := fetchViaDaemonTunnel(rawURL, subscription); perr == nil {
+		header, readErr := readResponse(resp)
+		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit {
+			return header, readErr
 		}
 	}
 	return nil, err

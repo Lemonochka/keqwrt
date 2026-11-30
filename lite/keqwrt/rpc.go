@@ -469,8 +469,15 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		var fetchedSub Subscription
 		targetSubID := "manual"
 		if subURL != "" {
-			fetchedSub, err = FetchSubscription(subURL, "")
+			identity, err := parseSubscriptionHWID(str("hwidMode"), str("hwidValue"), str("deviceModel"))
 			if err != nil {
+				return nil, err
+			}
+			fetchedSub, err = fetchSubscription(subURL, "", statePath, sockPath, identity)
+			if err != nil {
+				if err == errHWIDRequired || err == errHWIDLimit {
+					return nil, err
+				}
 				return nil, fmt.Errorf("не удалось загрузить подписку: %w", err)
 			}
 			targetSubID = fetchedSub.ID
@@ -523,26 +530,45 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		TriggerBackgroundPing(statePath, sockPath, targetSubID)
 		return buildFull()
 
-	case "refresh_sub":
+	case "refresh_sub", "set_sub_hwid":
 		subID := str("id")
+		edit := method == "set_sub_hwid"
+		var identity subscriptionHWID
+		if edit {
+			if subID == "" {
+				return nil, errors.New("Subscription not found.")
+			}
+			var err error
+			identity, err = parseSubscriptionHWID(str("hwidMode"), str("hwidValue"), str("deviceModel"))
+			if err != nil {
+				return nil, err
+			}
+		}
 		stSnap, err := LoadState(statePath)
 		if err != nil {
 			return nil, err
 		}
 		type subUpdate struct {
-			id  string
-			sub Subscription
+			previous Subscription
+			next     Subscription
 		}
 		var updates []subUpdate
-		for i := range stSnap.Subs {
-			if stSnap.Subs[i].URL == "" || (subID != "" && stSnap.Subs[i].ID != subID) {
+		for _, sub := range stSnap.Subs {
+			if sub.URL == "" || (subID != "" && sub.ID != subID) {
 				continue
 			}
-			updated, ferr := FetchSubscription(stSnap.Subs[i].URL, stSnap.Subs[i].ID)
+			choice := sub.HWID
+			if edit {
+				choice = identity
+			}
+			updated, ferr := fetchSubscription(sub.URL, sub.ID, statePath, sockPath, choice)
 			if ferr != nil {
 				return nil, ferr
 			}
-			updates = append(updates, subUpdate{id: stSnap.Subs[i].ID, sub: updated})
+			updates = append(updates, subUpdate{previous: sub, next: updated})
+		}
+		if edit && len(updates) == 0 {
+			return nil, errors.New("Subscription not found.")
 		}
 
 		var vpnOn, srvChanged bool
@@ -550,12 +576,14 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			ApplyPingsCache(st, sockPath)
 			prevSrv := st.ServerID
 			for _, u := range updates {
-				for i := range st.Subs {
-					if st.Subs[i].ID == u.id {
-						st.Subs[i] = u.sub
-						break
+				current := st.FindSub(u.previous.ID)
+				if current == nil || current.URL != u.previous.URL || current.HWID != u.previous.HWID {
+					if edit {
+						return errors.New("Subscription changed. Open the HWID settings again.")
 					}
+					continue
 				}
+				*current = u.next
 			}
 			st.normalize()
 			vpnOn = st.VpnOn

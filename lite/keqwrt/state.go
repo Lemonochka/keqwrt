@@ -41,6 +41,7 @@ type State struct {
 	Presets    []Preset          `json:"presets,omitempty"`
 	Rules      []UserRule        `json:"rules,omitempty"`
 	Subs       []Subscription    `json:"subs"`
+	RouterHWID string            `json:"routerHwid,omitempty"`
 	DevModes   map[string]string `json:"devModes"` // key: MAC (lower) or IP -> proxy | direct
 
 	routerIPv6Off bool
@@ -73,15 +74,16 @@ type UserRule struct {
 }
 
 type Subscription struct {
-	ID        string       `json:"id"`
-	Name      string       `json:"name"`
-	URL       string       `json:"url,omitempty"`
-	UsedBytes int64        `json:"usedBytes,omitempty"`
-	Total     int64        `json:"totalBytes,omitempty"`
-	Expire    int64        `json:"expire,omitempty"`
-	IntervalH int          `json:"intervalH,omitempty"`
-	UpdatedAt int64        `json:"updatedAt,omitempty"`
-	Servers   []ServerNode `json:"servers"`
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	URL       string           `json:"url,omitempty"`
+	HWID      subscriptionHWID `json:"hwid,omitzero"`
+	UsedBytes int64            `json:"usedBytes,omitempty"`
+	Total     int64            `json:"totalBytes,omitempty"`
+	Expire    int64            `json:"expire,omitempty"`
+	IntervalH int              `json:"intervalH,omitempty"`
+	UpdatedAt int64            `json:"updatedAt,omitempty"`
+	Servers   []ServerNode     `json:"servers"`
 }
 
 type ServerNode struct {

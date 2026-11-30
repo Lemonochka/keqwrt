@@ -25,6 +25,7 @@
 					"set_auto",
 					"add_input",
 					"refresh_sub",
+				"set_sub_hwid",
 					"del_sub",
 					"del_server",
 					"ping_servers",

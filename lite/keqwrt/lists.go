@@ -242,7 +242,7 @@ func EnsureGeoSiteCode(dir, code string) bool {
 	if _, err := geodata.ParseDomainRule("geosite:"+upper, geodata.Domain_Domain); err == nil {
 		return true
 	}
-	b, _, err := fetchURLWithFallback(CommunitySiteBase+strings.ToLower(upper), 8*time.Second)
+	b, _, err := fetchURLWithFallback(CommunitySiteBase+strings.ToLower(upper), 8*time.Second, nil)
 	if err != nil {
 		return false
 	}
@@ -316,7 +316,7 @@ func parseCommunityDataFile(b []byte, depth int) []string {
 		tok := fields[0]
 		if strings.HasPrefix(tok, "include:") {
 			inc := strings.TrimPrefix(tok, "include:")
-			if ib, _, err := fetchURLWithFallback(CommunitySiteBase+inc, 6*time.Second); err == nil {
+			if ib, _, err := fetchURLWithFallback(CommunitySiteBase+inc, 6*time.Second, nil); err == nil {
 				out = append(out, parseCommunityDataFile(ib, depth+1)...)
 			}
 			continue
@@ -336,7 +336,7 @@ func parseCommunityDataFile(b []byte, depth int) []string {
 func refreshPlainList(rawURL, path, code string, minimum int, scan func(*bufio.Scanner, func(proto.Message) error) error) error {
 	var entry []byte
 	count := 0
-	_, err := readURLWithFallback(rawURL, 20*time.Second, func(r io.Reader) error {
+	_, err := readURLWithFallback(rawURL, 20*time.Second, nil, func(r io.Reader) error {
 		entry = protowire.AppendTag(entry[:0], 1, protowire.BytesType)
 		entry = protowire.AppendString(entry, code)
 		count = 0

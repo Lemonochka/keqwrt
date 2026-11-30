@@ -17,8 +17,9 @@ var callPollStatus  = rpc.declare({ object: 'luci.keqwrt', method: 'poll_status'
 var callToggleVpn   = rpc.declare({ object: 'luci.keqwrt', method: 'toggle_vpn', params: ['on'] });
 var callPickServer  = rpc.declare({ object: 'luci.keqwrt', method: 'pick_server', params: ['id'] });
 var callSetAuto     = rpc.declare({ object: 'luci.keqwrt', method: 'set_auto', params: ['subId', 'auto'] });
-var callAddInput    = rpc.declare({ object: 'luci.keqwrt', method: 'add_input', params: ['text'], reject: true });
+var callAddInput    = rpc.declare({ object: 'luci.keqwrt', method: 'add_input', params: ['text', 'hwidMode', 'hwidValue', 'deviceModel'], reject: true });
 var callRefreshSub  = rpc.declare({ object: 'luci.keqwrt', method: 'refresh_sub', params: ['id'] });
+var callSetSubHwid  = rpc.declare({ object: 'luci.keqwrt', method: 'set_sub_hwid', params: ['id', 'hwidMode', 'hwidValue', 'deviceModel'], reject: true });
 var callDelSub      = rpc.declare({ object: 'luci.keqwrt', method: 'del_sub', params: ['id'] });
 var callDelServer   = rpc.declare({ object: 'luci.keqwrt', method: 'del_server', params: ['id'] });
 var callPingServers = rpc.declare({ object: 'luci.keqwrt', method: 'ping_servers', params: ['subId', 'async'] });
@@ -417,6 +418,31 @@ var CSS = `
 .keq-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .keq-root.keq-busy [data-act] { pointer-events: none; }
 .keq-root.keq-busy [data-act="toggle-vpn"] { opacity: 0.55; }
+.keq-hwid-modal {
+	width: 100%;
+	max-width: 480px;
+	max-height: calc(100dvh - 32px);
+	overflow-y: auto;
+}
+.keq-hwid-modal .keq-modal-body { padding: 18px; }
+.keq-hwid-form { display: flex; flex-direction: column; gap: 16px; }
+.keq-hwid-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+#keq-hwid-fields { margin: 0; padding: 0; min-width: 0; border: 0; }
+#keq-hwid-fields legend { margin: 0 0 8px; padding: 0; font-size: inherit; }
+.keq-hwid-options {
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	padding: 0 14px;
+}
+.keq-hwid-option { padding: 11px 0; }
+.keq-hwid-option + .keq-hwid-option { border-top: 1px solid var(--border); }
+.keq-hwid-option label { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.keq-hwid-option input[type="radio"] { margin: 0; }
+.keq-hwid-option small, #keq-hwid-custom { margin: 7px 0 0 24px; }
+#keq-hwid-model-group { margin-top: 18px; }
+#keq-hwid-model-group label { display: block; margin-bottom: 7px; }
+#keq-hwid-fields [hidden], #keq-hwid-fields[hidden] { display: none; }
+#keq-sub-error:empty { display: none; }
 .keq-ibtn.keq-pinging { color: var(--pri); border-color: var(--pri); }
 `;
 
@@ -615,14 +641,16 @@ return view.extend({
 			return list[0] || null;
 		}
 
-		function runRpc(promise) {
+		function runRpc(promise, inlineError) {
 			vm.busy = true;
 			root.classList.add('keq-busy');
 			return promise.then(function(res) {
 				vm.busy = false;
 				root.classList.remove('keq-busy');
 				if (res && res.ok === false && res.error) {
-					ui.addNotification(null, E('p', i18n.error(language, res.error)), 'warning');
+					var message = i18n.error(language, res.error);
+					if (inlineError) inlineError.textContent = message;
+					else ui.addNotification(null, E('p', message), 'warning');
 				} else if (res && res.state) {
 					vm.data = res;
 					vm.pinging = !!res.pinging;
@@ -633,7 +661,8 @@ return view.extend({
 			}).catch(function(err) {
 				vm.busy = false;
 				root.classList.remove('keq-busy');
-				ui.addNotification(null, E('p', String(err)), 'danger');
+				if (inlineError) inlineError.textContent = String(err);
+				else ui.addNotification(null, E('p', String(err)), 'danger');
 				renderAll();
 			});
 		}
@@ -710,6 +739,7 @@ return view.extend({
 							) : '') +
 							'<button type="button" data-act="ping-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn' + (vm.pinging ? ' keq-pinging' : '') + '" title="' + tr('Check latency') + '">' + ICONS.bolt + '</button>' +
 							(sub.url ? (
+								'<button type="button" data-act="edit-hwid" data-id="' + esc(sub.id) + '" class="keq-btn" style="height:26px;padding:0 6px;font-size:12px" title="' + tr('Subscription HWID') + '">HWID</button>' +
 								'<button type="button" data-act="refresh-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="' + tr('Refresh subscription') + '">' + ICONS.refresh + '</button>' +
 								'<button type="button" data-act="del-sub" data-id="' + esc(sub.id) + '" class="keq-ibtn" title="' + tr('Delete subscription') + '">' + ICONS.close + '</button>'
 							) : '') +
@@ -1103,21 +1133,85 @@ return view.extend({
 			'</section>';
 		}
 
-		function openModal(title, innerHtml) {
+		function openModal(title, innerHtml, wide) {
 			modalHost.innerHTML =
 				'<div class="keq-modal-bg" data-act="modal-bg">' +
-					'<div class="keq-box" style="width:100%;max-width:440px">' +
+					'<div class="keq-box' + (wide ? ' keq-hwid-modal"' : '" style="width:100%;max-width:440px"') + '>' +
 						'<div class="keq-head" style="color:var(--txt);font-size:13.5px">' +
 							'<span>' + esc(title) + '</span>' +
 							'<button type="button" data-act="close-modal" class="keq-ibtn">' + ICONS.close + '</button>' +
 						'</div>' +
-						'<div style="padding:14px">' + innerHtml + '</div>' +
+						'<div class="keq-modal-body"' + (wide ? '' : ' style="padding:14px"') + '>' + innerHtml + '</div>' +
 					'</div>' +
 				'</div>';
 		}
 
 		function closeModal() {
 			modalHost.innerHTML = '';
+		}
+
+		function renderHwidFields(identity, hidden) {
+			identity = identity || {};
+			var mode = identity.mode || 'auto';
+			var routerHwid = vm.data.state.routerHwid;
+			return '<fieldset id="keq-hwid-fields" aria-label="HWID"' + (hidden ? ' hidden' : '') + '>' +
+				(hidden ? '<legend>HWID</legend>' : '') +
+				'<div class="keq-hwid-options">' +
+				[['auto', tr('Router HWID')], ['custom', tr('Custom HWID')], ['off', tr('Do not send')]].map(function(option) {
+					return '<div class="keq-hwid-option"><label><input type="radio" name="keq-hwid-mode" value="' + option[0] + '"' +
+						(mode === option[0] ? ' checked' : '') + '> ' + option[1] + '</label>' +
+						(option[0] === 'auto' ? '<small class="keq-mono" style="display:block;color:var(--muted);overflow-wrap:anywhere">' +
+							esc(routerHwid || tr('Created automatically')) + '</small>' : '') +
+						(option[0] === 'custom' ? '<div id="keq-hwid-custom"' + (mode === 'custom' ? '' : ' hidden') + '>' +
+							'<input type="text" id="keq-hwid-value" class="keq-input" style="width:100%" value="' + esc(identity.value || '') + '"' +
+							' aria-label="' + tr('Custom HWID') + '" spellcheck="false" autocapitalize="off" autocomplete="off"></div>' : '') +
+						'</div>';
+				}).join('') +
+				'</div>' +
+				'<div id="keq-hwid-model-group"' + (mode === 'off' ? ' hidden' : '') + '>' +
+					'<label for="keq-hwid-model">' + tr('Router model') + '</label>' +
+					'<input type="text" id="keq-hwid-model" class="keq-input" style="width:100%" value="' + esc(identity.model || '') + '"' +
+						' placeholder="' + tr('Optional') + '" autocomplete="off">' +
+				'</div>' +
+				'</fieldset>' +
+				'<div id="keq-sub-error" role="alert" style="color:var(--red);overflow-wrap:anywhere"></div>';
+		}
+
+		function readHwidFields() {
+			return {
+				mode: modalHost.querySelector('input[name="keq-hwid-mode"]:checked').value,
+				value: modalHost.querySelector('#keq-hwid-value').value.trim(),
+				model: modalHost.querySelector('#keq-hwid-model').value.trim()
+			};
+		}
+
+		function isSubscriptionLink(text) {
+			var lines = text.split('\n').map(function(line) { return line.trim(); }).filter(function(line) {
+				return line && line.charAt(0) !== '#';
+			});
+			return lines.length === 1 && /^https?:\/\//.test(lines[0]);
+		}
+
+		function submitSubscription(request, button) {
+			var errorEl = modalHost.querySelector('#keq-sub-error');
+			var fields = modalHost.querySelector('#keq-hwid-fields');
+			var area = modalHost.querySelector('#keq-add-area');
+			var label = button.textContent;
+			errorEl.textContent = '';
+			button.disabled = true;
+			button.textContent = tr('Loading…');
+			fields.disabled = true;
+			if (area) area.disabled = true;
+			runRpc(request, errorEl).then(function(res) {
+				if (res && res.state && modalHost.contains(button)) {
+					closeModal();
+					return;
+				}
+				fields.disabled = false;
+				if (area) area.disabled = false;
+				button.disabled = false;
+				button.textContent = label;
+			});
 		}
 
 		function renderAll() {
@@ -1215,6 +1309,13 @@ return view.extend({
 		}
 
 		root.addEventListener('change', function(ev) {
+			if (ev.target.name === 'keq-hwid-mode') {
+				var custom = modalHost.querySelector('#keq-hwid-custom');
+				custom.hidden = ev.target.value !== 'custom';
+				modalHost.querySelector('#keq-hwid-model-group').hidden = ev.target.value === 'off';
+				if (!custom.hidden) modalHost.querySelector('#keq-hwid-value').focus();
+				return;
+			}
 			if (ev.target.id !== 'keq-language') return;
 			runRpc(callSetLanguage(ev.target.value).then(function(res) {
 				if (res && res.ok) {
@@ -1227,6 +1328,11 @@ return view.extend({
 				var select = bodyEl.querySelector('#keq-language');
 				if (select) select.focus();
 			});
+		});
+
+		root.addEventListener('input', function(ev) {
+			if (ev.target.id === 'keq-add-area')
+				modalHost.querySelector('#keq-hwid-fields').hidden = !isSubscriptionLink(ev.target.value);
 		});
 
 		root.addEventListener('click', function(ev) {
@@ -1285,23 +1391,50 @@ return view.extend({
 			}
 			if (act === 'open-add') {
 				openModal(tr('Add'),
-					'<div style="display:flex;flex-direction:column;gap:10px">' +
+					'<div class="keq-hwid-form">' +
 						'<div style="font-size:12px;color:var(--muted)">' + tr('Enter one link per line, a subscription, or a full config') + '</div>' +
 						'<textarea id="keq-add-area" rows="4" class="keq-input" style="width:100%;height:auto;padding:8px 10px" placeholder="https://…"></textarea>' +
-						'<div style="display:flex;justify-content:flex-end;gap:8px">' +
+						renderHwidFields(null, true) +
+						'<div class="keq-hwid-actions">' +
 							'<button type="button" data-act="close-modal" class="keq-btn">' + tr('Cancel') + '</button>' +
 							'<button type="button" data-act="submit-add" class="keq-btn keq-btn-pri">' + tr('Add') + '</button>' +
 						'</div>' +
-					'</div>'
+					'</div>', true
 				);
 				return;
 			}
 			if (act === 'submit-add') {
+				if (vm.busy) return;
 				var area = modalHost.querySelector('#keq-add-area');
 				var txt = area ? area.value.trim() : '';
 				if (!txt) return;
-				closeModal();
-				runRpc(callAddInput(txt));
+				if (isSubscriptionLink(txt)) {
+					var addHwid = readHwidFields();
+					submitSubscription(callAddInput(txt, addHwid.mode, addHwid.value, addHwid.model), actEl);
+				} else {
+					closeModal();
+					runRpc(callAddInput(txt, '', '', ''));
+				}
+				return;
+			}
+			if (act === 'edit-hwid') {
+				var subId = actEl.getAttribute('data-id');
+				var sub = (vm.data.state.subs || []).find(function(item) { return item.id === subId; });
+				if (!sub || !sub.url) return;
+				openModal(tr('Subscription HWID'),
+					'<div class="keq-hwid-form">' +
+						renderHwidFields(sub.hwid, false) +
+						'<div class="keq-hwid-actions">' +
+							'<button type="button" data-act="close-modal" class="keq-btn">' + tr('Cancel') + '</button>' +
+							'<button type="button" data-act="save-hwid" data-id="' + esc(sub.id) + '" class="keq-btn keq-btn-pri">' + tr('Save and refresh') + '</button>' +
+						'</div>' +
+					'</div>', true);
+				return;
+			}
+			if (act === 'save-hwid') {
+				if (vm.busy) return;
+				var editHwid = readHwidFields();
+				submitSubscription(callSetSubHwid(actEl.getAttribute('data-id'), editHwid.mode, editHwid.value, editHwid.model), actEl);
 				return;
 			}
 			if (act === 'toggle-vpn') {

@@ -802,13 +802,14 @@ func (rt *DaemonRuntime) handleTunnelFetch(w http.ResponseWriter, r *http.Reques
 	}
 	defer tr.CloseIdleConnections()
 
-	cli := &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	cli := &http.Client{Transport: tr, Timeout: 15 * time.Second, CheckRedirect: checkFetchRedirect}
 	req, err := http.NewRequestWithContext(r.Context(), "GET", targetURL, nil)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	req.Header.Set("User-Agent", clientUserAgent)
+	setSubscriptionHeaders(req, r.Header.Get("X-Hwid"), r.Header.Get("X-Device-Model"))
 	resp, err := cli.Do(req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -816,7 +817,8 @@ func (rt *DaemonRuntime) handleTunnelFetch(w http.ResponseWriter, r *http.Reques
 	}
 	defer resp.Body.Close()
 
-	for _, hk := range []string{"Subscription-Userinfo", "Profile-Title", "Profile-Update-Interval"} {
+	for _, hk := range []string{"Subscription-Userinfo", "Profile-Title", "Profile-Update-Interval",
+		"X-Hwid-Not-Supported", "X-Hwid-Max-Devices-Reached", "X-Hwid-Limit"} {
 		if hv := resp.Header.Get(hk); hv != "" {
 			w.Header().Set(hk, hv)
 		}
@@ -966,14 +968,15 @@ func RequestDaemonAsyncPing(sockPath, subID string) bool {
 	return resp.StatusCode == 200
 }
 
-func fetchViaDaemonTunnel(rawURL string) (*http.Response, error) {
-	resp, err := unixHTTPClient(DefaultControlSck, 16*time.Second).Get("http://unix/fetch?url=" + url.QueryEscape(rawURL))
+func fetchViaDaemonTunnel(rawURL string, subscription *subscriptionFetch) (*http.Response, error) {
+	req, err := http.NewRequest("GET", "http://unix/fetch?url="+url.QueryEscape(rawURL), nil)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("tunnel HTTP %d", resp.StatusCode)
+	sockPath := DefaultControlSck
+	if subscription != nil {
+		sockPath = subscription.sockPath
+		setSubscriptionHeaders(req, subscription.hwid, subscription.model)
 	}
-	return resp, nil
+	return unixHTTPClient(sockPath, 16*time.Second).Do(req)
 }
