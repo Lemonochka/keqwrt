@@ -72,7 +72,7 @@ jobs:
               [ -f "dist/$f" ] || { echo "missing $f" >&2; ls -la dist; exit 1; }
             done
           done
-          for f in "luci-app-keqwrt_${VER}_all.ipk" "install.sh" "SHA256SUMS"; do
+          for f in "luci-app-keqwrt_${VER}_all.ipk" "install.sh" "uninstall.sh" "SHA256SUMS"; do
             [ -f "dist/$f" ] || { echo "missing $f" >&2; ls -la dist; exit 1; }
           done
           ( cd dist && sha256sum -c SHA256SUMS )

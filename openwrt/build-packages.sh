@@ -200,9 +200,11 @@ EOF
 	fi
 done
 
-cp "$ROOT/openwrt/install.sh" "$DIST/install.sh"
-sed -i 's/\r$//' "$DIST/install.sh"
-chmod 0755 "$DIST/install.sh"
+for script in install.sh uninstall.sh; do
+	cp "$ROOT/openwrt/$script" "$DIST/$script"
+	sed -i 's/\r$//' "$DIST/$script"
+	chmod 0755 "$DIST/$script"
+done
 
 (
 	cd "$DIST"

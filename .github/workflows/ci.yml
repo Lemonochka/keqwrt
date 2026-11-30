@@ -34,7 +34,7 @@ jobs:
                     tool/prepare-core.sh tool/export-core.sh; do
             bash -n "$bf"
           done
-          for sf in openwrt/install.sh \
+          for sf in openwrt/install.sh openwrt/uninstall.sh \
                     openwrt/files/etc/init.d/keqwrt \
                     openwrt/files/etc/uci-defaults/99-keqwrt \
                     openwrt/files/usr/libexec/keqwrt/firewall.sh \

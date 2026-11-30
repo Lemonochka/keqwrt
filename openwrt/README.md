@@ -26,6 +26,17 @@ ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 
 Скрипт сам проверит архитектуру процессора и свободное место на флешке, доустановит `ca-bundle`, `kmod-loop` и `kmod-nft-tproxy`, перезагрузит `rpcd` и добавит раздел **`Services -> keqwrt`** в веб-панель роутера.
 
+## Удаление с роутера
+
+Скопируйте [`uninstall.sh`](uninstall.sh) на роутер и запустите от `root`.
+
+```sh
+scp -O openwrt/uninstall.sh root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'sh /tmp/uninstall.sh'
+```
+
+Скрипт работает после установки через `install.sh`, `apk` или `opkg`. Подписки и настройки остаются в `/etc/keqwrt`. Если keqwrt отключал IPv6 на роутере, скрипт восстанавливает прежние параметры и перезапускает сеть.
+
 ## Вшивание сразу в готовую прошивку (OpenWrt ImageBuilder)
 
 Распакуйте `keqwrt-0.1.2-<arch>.tar.gz` в каталог `files/` официального OpenWrt ImageBuilder и соберите образ с нужными системными пакетами:
