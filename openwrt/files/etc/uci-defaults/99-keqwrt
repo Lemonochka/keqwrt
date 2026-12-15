@@ -2,6 +2,9 @@
 # Preserve keqwrt state across OpenWrt sysupgrade and reload rpcd/uhttpd.
 
 grep -q '^/etc/keqwrt$' /etc/sysupgrade.conf 2>/dev/null || echo '/etc/keqwrt' >> /etc/sysupgrade.conf
+mkdir -p /etc/crontabs
+grep -q 'xray ctl auto-refresh' /etc/crontabs/root 2>/dev/null || echo '17 * * * * [ -x /var/run/keqwrt/core/xray ] && GOMEMLIMIT=32MiB /var/run/keqwrt/core/xray ctl auto-refresh >/dev/null 2>&1 || true' >> /etc/crontabs/root
+/etc/init.d/cron reload >/dev/null 2>&1 || true
 /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
 exit 0

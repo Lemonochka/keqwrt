@@ -49,6 +49,10 @@ func main() {
 		_ = os.Setenv("xray.location.asset", effLists)
 		_ = os.Setenv("XRAY_LOCATION_ASSET", effLists)
 	}
+	if *sock != "" {
+		st, _ := keqwrt.LoadState(*statePath)
+		keqwrt.ConfigureRoutingEngine(st)
+	}
 
 	f, err := os.Open(*cfg)
 	if err != nil {

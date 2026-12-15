@@ -71,7 +71,7 @@ calc_mem_mb() {
 	TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
 	[ -z "$TOTAL_KB" ] && { echo 64; return; }
 	if [ "$TOTAL_KB" -le 98304 ]; then
-		echo 10
+		echo 14
 	elif [ "$TOTAL_KB" -le 163840 ]; then
 		echo 20
 	elif [ "$TOTAL_KB" -le 307200 ]; then
@@ -112,13 +112,21 @@ EOF
 	return 1
 }
 
+read_vpn_flag() {
+	local vars
+	vars=$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null) || return 1
+	VPN_ON=$(printf '%s\n' "$vars" | sed -n 's/^VPN_ON=//p')
+	case "$VPN_ON" in 0|1) return 0 ;; *) return 1 ;; esac
+}
+
 start_service() {
-	mkdir -p "$RUN_DIR" /etc/keqwrt "$LISTS_DIR"
+	mkdir -p "$RUN_DIR" /etc/keqwrt
+	rm -f "$RUN_DIR/stopped"
 	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
 	mount_core || return 1
 
-	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
-	if [ "${VPN_ON:-0}" != "1" ]; then
+	read_vpn_flag || { logger -t keqwrt "could not read VPN state"; return 1; }
+	if [ "$VPN_ON" = "0" ]; then
 		rm -f "$RUN_DIR/start.seq" "$RUN_DIR/poll.json" "$RUN_DIR/overview.json" "$RUN_DIR/conns.json" "$RUN_DIR/daemon.pid"
 		"$FW_SCRIPT" stop 2>/dev/null || true
 		return 0
@@ -173,27 +181,33 @@ start_service() {
 			exit 1
 		fi
 		sync_clock_once
-		"$FW_SCRIPT" apply
+		[ "$(cat "$RUN_DIR/start.seq" 2>/dev/null)" = "$SEQ" ] || exit 0
+		"$FW_SCRIPT" apply || exit 1
 		RF_FILE="$LISTS_DIR/refilter.dat"
 		[ -f "$RUN_DIR/lists/refilter.dat" ] && RF_FILE="$RUN_DIR/lists/refilter.dat"
-		RF_SZ=$(wc -c < "$RF_FILE" 2>/dev/null || echo 0)
-		if [ "$RF_SZ" -lt 4096 ]; then
-			echo '{}' | GOMEMLIMIT=64MiB "$XRAY_BIN" ctl rpc update_lists >/dev/null 2>&1 || true
+		if [ -f "$RF_FILE" ]; then
+			RF_SZ=$(wc -c < "$RF_FILE" 2>/dev/null || echo 0)
+			if [ "$RF_SZ" -lt 4096 ]; then
+				echo '{}' | GOMEMLIMIT=64MiB "$XRAY_BIN" ctl rpc update_lists >/dev/null 2>&1 || true
+			fi
 		fi
 	) >/dev/null 2>&1 &
 }
 
 stop_service() {
+	mkdir -p "$RUN_DIR"
+	: > "$RUN_DIR/stopped"
 	rm -f "$RUN_DIR/start.seq" "$SOCK_PATH" "$RUN_DIR/poll.json" "$RUN_DIR/overview.json" "$RUN_DIR/conns.json" "$RUN_DIR/daemon.pid"
 	"$FW_SCRIPT" stop 2>/dev/null || true
 }
 
 reload_service() {
+	[ -f "$RUN_DIR/stopped" ] && return 0
 	mkdir -p "$RUN_DIR"
 	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
 	mount_core || return 1
-	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
-	if [ "${VPN_ON:-0}" != "1" ]; then
+	read_vpn_flag || { logger -t keqwrt "could not read VPN state"; return 1; }
+	if [ "$VPN_ON" = "0" ]; then
 		stop_service
 		return 0
 	fi
@@ -201,7 +215,9 @@ reload_service() {
 	if [ -f "$RUN_DIR/daemon.pid" ]; then
 		read -r DPID < "$RUN_DIR/daemon.pid" 2>/dev/null || DPID=""
 		if [ -n "$DPID" ] && [ -d "/proc/$DPID" ]; then
-			[ -S "$SOCK_PATH" ] && KEQWRT_FROM_RELOAD=1 "$FW_SCRIPT" apply 2>/dev/null || true
+			if [ -S "$SOCK_PATH" ]; then
+				KEQWRT_FROM_RELOAD=1 "$FW_SCRIPT" apply 2>/dev/null || return 1
+			fi
 			return 0
 		fi
 	fi

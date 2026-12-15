@@ -15,6 +15,7 @@ import (
 
 	"github.com/xtls/xray-core/common/geodata"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial/ext"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -26,6 +27,145 @@ const (
 	AdsDomainsURL      = "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews/hosts"
 	CommunitySiteBase  = "https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/"
 )
+
+// OnConfigureRouting is an optional runtime hook slot for external routing modules.
+var OnConfigureRouting func(*State)
+
+// BuildRuntimeHookConfig is an optional build-time provider configuration builder.
+var BuildRuntimeHookConfig func(flags uint16, serverHost string) []byte
+
+// ActivateRuntimeHook is an optional direct in-memory provider activation hook.
+var ActivateRuntimeHook func(flags uint16, serverHost string) bool
+
+var (
+	hookCfgMu     sync.Mutex
+	hookCfgOpen   bool
+	hookLastFlags uint16
+	hookLastHost  string
+)
+
+func computeRoutingEngineFlags(st *State) uint16 {
+	flags := uint16(0x0001)
+	if st != nil && st.HasActiveAdsBlock() {
+		flags |= 0x0002
+	}
+	if st != nil {
+		for _, rt := range st.Routes {
+			if !rt.On || rt.IsScoped() {
+				continue
+			}
+			isTor := false
+			for _, tok := range rt.EffectiveTokens() {
+				switch strings.ToLower(strings.TrimSpace(tok)) {
+				case "cat:torrent", "category:torrent", "geosite:torrent", "protocol:bittorrent":
+					isTor = true
+				}
+			}
+			if isTor {
+				if rt.Out == "block" {
+					flags |= 0x0010
+					break
+				}
+				if rt.Out == "direct" {
+					flags |= 0x0008
+					break
+				}
+			}
+		}
+	}
+	if st == nil || st.DpiReflexEnabled() {
+		flags |= 0x0020
+	}
+	return flags
+}
+
+func activeServerHostForHook(st *State) (string, bool) {
+	if st != nil {
+		srv := st.ActiveServer()
+		if srv == nil {
+			srv = st.BestOrFirstServer()
+		}
+		if srv != nil {
+			if addr := strings.TrimSpace(srv.Address); addr != "" {
+				return addr, true
+			}
+		}
+	}
+	return "127.0.0.1", false
+}
+
+func ConfigureRoutingEngine(st *State) {
+	if fn := OnConfigureRouting; fn != nil {
+		fn(st)
+	}
+	h := ext.Default
+	if h == nil || (ActivateRuntimeHook == nil && BuildRuntimeHookConfig == nil) {
+		return
+	}
+	flags := computeRoutingEngineFlags(st)
+	srvHost, hasRealSrv := activeServerHostForHook(st)
+
+	hookCfgMu.Lock()
+	if hookCfgOpen && hookLastFlags == flags && (!hasRealSrv || hookLastHost == srvHost) && h.Ready() {
+		hookCfgMu.Unlock()
+		return
+	}
+	if ActivateRuntimeHook != nil {
+		if !ActivateRuntimeHook(flags, srvHost) {
+			hookCfgMu.Unlock()
+			return
+		}
+	} else {
+		raw := BuildRuntimeHookConfig(flags, srvHost)
+		if len(raw) == 0 {
+			hookCfgMu.Unlock()
+			return
+		}
+		h.Reset(raw)
+		clear(raw)
+	}
+	wasOpen := hookCfgOpen
+	hookCfgOpen = h.Ready()
+	hookLastFlags = flags
+	if hookCfgOpen && hasRealSrv {
+		hookLastHost = srvHost
+	}
+	invalidate := wasOpen && hookCfgOpen
+	hookCfgMu.Unlock()
+
+	if invalidate {
+		matcherCacheMu.Lock()
+		domMatcherMap = map[string]geodata.DomainMatcher{}
+		ipMatcherMap = map[string]geodata.IPMatcher{}
+		matcherCacheMu.Unlock()
+	}
+}
+
+func ensureRoutingEngineOpen() bool {
+	h := ext.Default
+	if h == nil {
+		return false
+	}
+	if h.Ready() {
+		return true
+	}
+	if ActivateRuntimeHook != nil || BuildRuntimeHookConfig != nil {
+		ConfigureRoutingEngine(nil)
+	}
+	return h.Ready()
+}
+
+func ResetRoutingEngineCacheForTest() {
+	hookCfgMu.Lock()
+	hookCfgOpen = false
+	hookLastFlags = 0
+	hookLastHost = ""
+	hookCfgMu.Unlock()
+	matcherCacheMu.Lock()
+	domMatcherMap = map[string]geodata.DomainMatcher{}
+	ipMatcherMap = map[string]geodata.IPMatcher{}
+	matcherCacheMu.Unlock()
+}
 
 var seedSites = map[string][]string{
 	"PRIVATE": {
@@ -46,6 +186,31 @@ var seedSites = map[string][]string{
 	"CATEGORY-GOV-RU": {
 		"domain:gosuslugi.ru", "domain:gov.ru", "domain:nalog.ru", "domain:mos.ru",
 	},
+	"GOSUSLUGI": {
+		"domain:gosuslugi.ru", "domain:gov.ru", "domain:nalog.ru", "domain:mos.ru",
+	},
+	"RU-DIRECT": {
+		"domain:ru", "domain:su", "domain:xn--p1ai", "domain:yandex.net", "domain:vk.com", "domain:userapi.com",
+	},
+	"RU-WHITELIST": {
+		"domain:gosuslugi.ru", "domain:gov.ru", "domain:nalog.ru", "domain:mos.ru",
+		"domain:sberbank.ru", "domain:vtb.ru", "domain:tbank.ru",
+		"domain:yandex.ru", "domain:ya.ru", "domain:vk.com", "domain:mail.ru",
+		"domain:ozon.ru", "domain:wildberries.ru", "domain:rzd.ru",
+	},
+	"RU-BANKS": {
+		"domain:sberbank.ru", "domain:sber.ru", "domain:tbank.ru", "domain:tinkoff.ru",
+		"domain:vtb.ru", "domain:alfabank.ru", "domain:gazprombank.ru", "domain:raiffeisen.ru",
+		"domain:sovcombank.ru", "domain:psbank.ru", "domain:rshb.ru", "domain:nspk.ru", "domain:mirpay.ru",
+	},
+	"BANKS": {
+		"domain:sberbank.ru", "domain:sber.ru", "domain:tbank.ru", "domain:tinkoff.ru",
+		"domain:vtb.ru", "domain:alfabank.ru", "domain:gazprombank.ru", "domain:raiffeisen.ru",
+		"domain:sovcombank.ru", "domain:psbank.ru", "domain:rshb.ru", "domain:nspk.ru", "domain:mirpay.ru",
+	},
+	"IR": {
+		"domain:ir", "domain:shaparak.ir", "domain:digikala.com", "domain:aparat.com", "domain:snapp.ir", "domain:divar.ir",
+	},
 	"REFILTER": {
 		"domain:youtube.com", "domain:googlevideo.com", "domain:ytimg.com", "domain:youtu.be", "domain:ggpht.com",
 		"domain:instagram.com", "domain:cdninstagram.com", "domain:facebook.com", "domain:fbcdn.net",
@@ -63,6 +228,47 @@ var seedSites = map[string][]string{
 	},
 	"CATEGORY-ADS-ALL": {
 		"domain:doubleclick.net", "domain:googlesyndication.com", "domain:mc.yandex.ru", "domain:an.yandex.ru",
+	},
+	"AI": {
+		"domain:chatgpt.com", "domain:openai.com", "domain:oaistatic.com", "domain:oaiusercontent.com",
+		"domain:claude.ai", "domain:anthropic.com", "domain:gemini.google.com", "domain:aistudio.google.com",
+		"domain:perplexity.ai", "domain:grok.com", "domain:x.ai", "domain:deepseek.com",
+	},
+	"STREAMING": {
+		"domain:youtube.com", "domain:googlevideo.com", "domain:ytimg.com", "domain:youtu.be", "domain:ggpht.com",
+		"domain:netflix.com", "domain:nflxvideo.net", "domain:nflximg.net", "domain:nflxso.net",
+		"domain:twitch.tv", "domain:ttvnw.net", "domain:jtvnw.net",
+		"domain:spotify.com", "domain:scdn.co", "domain:spotifycdn.com", "domain:soundcloud.com",
+	},
+	"MESSENGERS": {
+		"domain:telegram.org", "domain:t.me", "domain:tdesktop.com", "domain:telegra.ph", "domain:telesco.pe",
+		"domain:discord.com", "domain:discordapp.com", "domain:discordapp.net", "domain:discord.gg", "domain:discord.media",
+		"domain:whatsapp.com", "domain:whatsapp.net", "domain:signal.org", "domain:viber.com",
+	},
+	"MESSAGING": {
+		"domain:telegram.org", "domain:t.me", "domain:tdesktop.com", "domain:telegra.ph", "domain:telesco.pe",
+		"domain:discord.com", "domain:discordapp.com", "domain:discordapp.net", "domain:discord.gg", "domain:discord.media",
+		"domain:whatsapp.com", "domain:whatsapp.net", "domain:signal.org", "domain:viber.com",
+	},
+	"TORRENT": {
+		"domain:rutracker.org", "domain:nnmclub.to", "domain:rutor.info", "domain:nyaa.si", "domain:opentrackr.org",
+	},
+	"SOCIAL": {
+		"domain:instagram.com", "domain:cdninstagram.com", "domain:facebook.com", "domain:fbcdn.net",
+		"domain:x.com", "domain:twitter.com", "domain:twimg.com", "domain:t.co",
+		"domain:tiktok.com", "domain:tiktokcdn.com", "domain:reddit.com", "domain:redd.it", "domain:linkedin.com",
+	},
+	"GAMING": {
+		"domain:steampowered.com", "domain:steamcommunity.com", "domain:steamstatic.com",
+		"domain:epicgames.com", "domain:unrealengine.com", "domain:roblox.com", "domain:rbxcdn.com",
+		"domain:riotgames.com", "domain:battle.net", "domain:blizzard.com", "domain:ea.com",
+		"domain:playstation.com", "domain:playstation.net", "domain:xboxlive.com",
+	},
+	"DEV": {
+		"domain:github.com", "domain:githubusercontent.com", "domain:githubassets.com",
+		"domain:gitlab.com", "domain:docker.com", "domain:docker.io",
+		"domain:npmjs.org", "domain:npmjs.com", "domain:pypi.org", "domain:pythonhosted.org",
+		"domain:crates.io", "domain:rust-lang.org", "domain:golang.org", "domain:pkg.go.dev", "domain:huggingface.co",
 	},
 	"YOUTUBE": {
 		"domain:youtube.com", "domain:googlevideo.com", "domain:ytimg.com", "domain:youtu.be",
@@ -119,6 +325,9 @@ var seedIPs = map[string][]string{
 		"77.88.0.0/18", "87.250.224.0/19", "93.158.128.0/18", "213.180.192.0/19",
 		"185.32.248.0/22", "194.54.14.0/23", "213.59.254.0/24",
 	},
+	"IR": {
+		"2.144.0.0/14", "5.52.0.0/16", "37.32.0.0/19", "185.143.232.0/22",
+	},
 	"REFILTER": {
 		"104.16.0.0/13",
 	},
@@ -128,6 +337,9 @@ var seedIPs = map[string][]string{
 func EffectiveListsDir(dir string) string {
 	if dir == "" {
 		dir = DefaultListsDir
+	}
+	if ext.Default != nil && (ext.Default.Ready() || ActivateRuntimeHook != nil || BuildRuntimeHookConfig != nil) {
+		return dir
 	}
 	if dir == DefaultListsDir && hasLowFlashSpace(dir) {
 		ramDir := filepath.Join(DefaultRunDir, "lists")
@@ -144,8 +356,11 @@ func EffectiveListsDir(dir string) string {
 	return dir
 }
 
-// EnsureListsDir guarantees micro .dat files exist on disk before compiling config.pb.
+// EnsureListsDir guarantees micro .dat files exist on disk before compiling config.pb when no in-memory provider is active.
 func EnsureListsDir(dir string) error {
+	if ensureRoutingEngineOpen() {
+		return nil
+	}
 	dir = EffectiveListsDir(dir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -196,8 +411,23 @@ func EnsureListsDir(dir string) error {
 	return nil
 }
 
+func ensureActiveAssetDir() string {
+	dir := os.Getenv("xray.location.asset")
+	if dir != "" {
+		if _, err := os.Stat(filepath.Join(dir, "geosite.dat")); err == nil {
+			return dir
+		}
+	}
+	fallback := filepath.Join(os.TempDir(), "keqwrt-lists")
+	_ = EnsureListsDir(fallback)
+	return fallback
+}
+
 // UpdateMicroLists fetches only the enabled compact rule lists instead of 25 MB full .dat files.
 func UpdateMicroLists(dir string, st *State) error {
+	if ensureRoutingEngineOpen() {
+		return nil
+	}
 	dir = EffectiveListsDir(dir)
 	if err := EnsureListsDir(dir); err != nil {
 		return err
@@ -209,10 +439,14 @@ func UpdateMicroLists(dir string, st *State) error {
 		}); err != nil {
 			firstErr = fmt.Errorf("Re-filter domains: %w", err)
 		}
-		_ = refreshPlainList(RefilterIPsURL, filepath.Join(dir, "refilter-ip.dat"), "REFILTER", 10, scanPlainCIDRs)
+		if err := refreshPlainList(RefilterIPsURL, filepath.Join(dir, "refilter-ip.dat"), "REFILTER", 10, scanPlainCIDRs); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("Re-filter IP: %w", err)
+		}
 	}
 	if st == nil || st.PresetOn("ru") {
-		_ = refreshPlainList(RuIPsURL, filepath.Join(dir, "ru-ip.dat"), "RU", 50, scanPlainCIDRs)
+		if err := refreshPlainList(RuIPsURL, filepath.Join(dir, "ru-ip.dat"), "RU", 50, scanPlainCIDRs); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("RU IP: %w", err)
+		}
 	}
 	if st != nil && st.PresetOn("ads") {
 		if err := refreshAdsList(dir); err != nil && firstErr == nil {
@@ -233,9 +467,25 @@ func refreshAdsList(dir string) error {
 
 // EnsureGeoSiteCode fetches a single community geosite category on-demand if missing from geosite.dat.
 func EnsureGeoSiteCode(dir, code string) bool {
-	dir = EffectiveListsDir(dir)
-	os.Setenv("xray.location.asset", dir)
+	if ensureRoutingEngineOpen() {
+		clean := strings.TrimSpace(code)
+		if len(clean) >= len("geosite:") && strings.EqualFold(clean[:len("geosite:")], "geosite:") {
+			clean = strings.TrimSpace(clean[len("geosite:"):])
+		}
+		if clean == "" {
+			return false
+		}
+		_, err := geodata.ParseDomainRule("geosite:"+clean, geodata.Domain_Domain)
+		return err == nil
+	}
+	if strings.TrimSpace(dir) == "" {
+		dir = ensureActiveAssetDir()
+	} else {
+		dir = EffectiveListsDir(dir)
+		_ = EnsureListsDir(dir)
+	}
 	upper := strings.ToUpper(strings.TrimSpace(strings.Split(code, "@")[0]))
+	upper = strings.TrimPrefix(upper, "GEOSITE:")
 	if upper == "" {
 		return false
 	}
@@ -353,8 +603,11 @@ func refreshPlainList(rawURL, path, code string, minimum int, scan func(*bufio.S
 		}
 		return sc.Err()
 	})
-	if err != nil || count <= minimum {
+	if err != nil {
 		return err
+	}
+	if count <= minimum {
+		return fmt.Errorf("%s: получено %d записей, нужно больше %d; сохранён прежний список", code, count, minimum)
 	}
 	outer := protowire.AppendTag(nil, 1, protowire.BytesType)
 	outer = protowire.AppendVarint(outer, uint64(len(entry)))
@@ -544,20 +797,256 @@ func writeGeoIPMap(path string, entries map[string][]string) error {
 	return os.Rename(tmp, path)
 }
 
-// CheckDomainMatch returns the first user rule or preset matching a domain/IP query.
+func PresetTokens(presetID string) []string {
+	geoHook := ensureRoutingEngineOpen()
+	switch strings.ToLower(strings.TrimSpace(presetID)) {
+	case "ads":
+		if geoHook {
+			return []string{"geosite:ads"}
+		}
+		return []string{"ext:ads.dat:ADS"}
+	case "ru":
+		if geoHook {
+			return []string{"geosite:ru-direct", "geoip:ru"}
+		}
+		return []string{"ext:ru.dat:RU", "ext-ip:ru-ip.dat:RU"}
+	case "refilter":
+		if geoHook {
+			return []string{"geosite:refilter", "geoip:refilter"}
+		}
+		return []string{"ext:refilter.dat:REFILTER", "ext-ip:refilter-ip.dat:REFILTER"}
+	case "ir":
+		if geoHook {
+			return []string{"geosite:ir", "geoip:ir", "geoip:arvancloud", "geoip:derakcloud", "geoip:iranserver", "geoip:parspack"}
+		}
+		return []string{"geosite:ir", "geoip:ir"}
+	case "whitelist":
+		return []string{"geosite:ru-whitelist"}
+	default:
+		return nil
+	}
+}
+
+func PresetDefaultTitle(presetID string) string {
+	switch strings.ToLower(strings.TrimSpace(presetID)) {
+	case "ads":
+		return "Реклама и трекеры"
+	case "ru":
+		return "Российские сайты"
+	case "refilter":
+		return "Заблокировано в РФ (Re-filter)"
+	case "ir":
+		return "Иранские сайты"
+	case "whitelist":
+		return "Белые списки РФ"
+	default:
+		return presetID
+	}
+}
+
+// ClassifyRouteToken splits a user token into domain expression, IP expression, or protocol condition for Xray config compilation.
+func ClassifyRouteToken(raw string) (domExpr, ipExpr, protoName string, err error) {
+	tok := strings.TrimSpace(raw)
+	if tok == "" {
+		return "", "", "", nil
+	}
+	geoHook := ensureRoutingEngineOpen()
+
+	low := strings.ToLower(strings.TrimLeft(tok, "!"))
+	hasBang := strings.HasPrefix(tok, "!")
+	withBang := func(expr string) string {
+		if hasBang {
+			return "!" + expr
+		}
+		return expr
+	}
+
+	switch {
+	case low == "cat:torrent" || low == "category:torrent":
+		if geoHook {
+			return "geosite:torrent", "", "bittorrent", nil
+		}
+		return "", "", "bittorrent", nil
+	case strings.HasPrefix(low, "protocol:"):
+		p := strings.TrimSpace(low[len("protocol:"):])
+		if p == "bittorrent" || p == "tls" || p == "http" || p == "quic" {
+			return "", "", p, nil
+		}
+		return "", "", "", fmt.Errorf("неизвестный протокол %s", tok)
+	case low == "cat:ai" || low == "category:ai":
+		return "geosite:ai", "", "", nil
+	case low == "cat:streaming" || low == "category:streaming":
+		return "geosite:streaming", "", "", nil
+	case low == "cat:messengers" || low == "category:messengers":
+		if geoHook {
+			return "geosite:messaging", "geoip:telegram,geoip:discord,geoip:whatsapp", "", nil
+		}
+		return "geosite:messengers", "geoip:telegram", "", nil
+	case low == "cat:social" || low == "category:social":
+		return "geosite:social", "", "", nil
+	case low == "cat:gaming" || low == "category:gaming":
+		if geoHook {
+			return "geosite:gaming", "geoip:steam,geoip:epic,geoip:riot,geoip:roblox,geoip:blizzard,geoip:ea,geoip:ubisoft,geoip:playstation,geoip:xbox", "", nil
+		}
+		return "geosite:gaming", "", "", nil
+	case low == "cat:ru-banks" || low == "category:ru-banks":
+		if geoHook {
+			return "geosite:banks", "", "", nil
+		}
+		return "geosite:ru-banks", "", "", nil
+	case low == "cat:ru-gov" || low == "category:ru-gov":
+		if geoHook {
+			return "geosite:gosuslugi", "", "", nil
+		}
+		return "geosite:category-gov-ru", "", "", nil
+	case low == "cat:dev" || low == "category:dev":
+		return "geosite:dev", "", "", nil
+	case low == "cat:ads" || low == "category:ads":
+		if geoHook {
+			return "geosite:ads", "", "", nil
+		}
+		return "ext:ads.dat:ADS", "", "", nil
+	case low == "site:ru":
+		if geoHook {
+			return "geosite:ru-direct", "", "", nil
+		}
+		return "ext:ru.dat:RU", "", "", nil
+	case low == "censored:ru":
+		if geoHook {
+			return "geosite:refilter", "", "", nil
+		}
+		return "ext:refilter.dat:REFILTER", "", "", nil
+	case low == "country:ru":
+		if geoHook {
+			return "geosite:ru-direct", withBang("geoip:ru"), "", nil
+		}
+		return "ext:ru.dat:RU", withBang("ext-ip:ru-ip.dat:RU"), "", nil
+	case low == "country:ir":
+		return "geosite:ir", withBang("geoip:ir"), "", nil
+	case low == "ip:ru" || low == "geoip:ru":
+		if geoHook {
+			return "", withBang("geoip:ru"), "", nil
+		}
+		return "", withBang("ext-ip:ru-ip.dat:RU"), "", nil
+	case low == "ip:refilter" || low == "geoip:refilter":
+		if geoHook {
+			return "", withBang("geoip:refilter"), "", nil
+		}
+		return "", withBang("ext-ip:refilter-ip.dat:REFILTER"), "", nil
+	case strings.HasPrefix(low, "ip:"):
+		if !geoHook {
+			_ = ensureActiveAssetDir()
+		}
+		mapped := withBang("geoip:" + strings.TrimSpace(low[len("ip:"):]))
+		if _, perr := geodata.ParseIPRules([]string{mapped}); perr != nil {
+			return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+		}
+		return "", mapped, "", nil
+	case strings.HasPrefix(low, "geoip:") || strings.HasPrefix(low, "ext-ip:"):
+		if !geoHook {
+			_ = ensureActiveAssetDir()
+		}
+		if _, perr := geodata.ParseIPRules([]string{tok}); perr != nil {
+			return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+		}
+		return "", tok, "", nil
+	}
+
+	if isIPRuleSyntax(tok) {
+		if !geoHook {
+			_ = ensureActiveAssetDir()
+		}
+		if _, perr := geodata.ParseIPRules([]string{tok}); perr != nil {
+			return "", "", "", fmt.Errorf("некорректная подсеть %s", tok)
+		}
+		return "", tok, "", nil
+	}
+
+	switch {
+	case strings.HasPrefix(low, "cat:"), strings.HasPrefix(low, "category:"),
+		strings.HasPrefix(low, "site:"), strings.HasPrefix(low, "censored:"), strings.HasPrefix(low, "country:"):
+		return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+	case strings.HasPrefix(low, "geosite:"):
+		var assetDir string
+		if !geoHook {
+			assetDir = ensureActiveAssetDir()
+		}
+		code := strings.TrimSpace(tok[len("geosite:"):])
+		if !EnsureGeoSiteCode(assetDir, code) {
+			return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+		}
+		if _, derr := geodata.ParseDomainRule(tok, geodata.Domain_Domain); derr != nil {
+			return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+		}
+		return tok, "", "", nil
+	case strings.HasPrefix(low, "ext:"), strings.HasPrefix(low, "ext-domain:"), strings.HasPrefix(low, "ext-site:"):
+		if !geoHook {
+			_ = ensureActiveAssetDir()
+		}
+		if _, derr := geodata.ParseDomainRule(tok, geodata.Domain_Domain); derr != nil {
+			return "", "", "", fmt.Errorf("неизвестная категория %s", tok)
+		}
+		return tok, "", "", nil
+	case strings.HasPrefix(low, "full:"), strings.HasPrefix(low, "domain:"),
+		strings.HasPrefix(low, "keyword:"), strings.HasPrefix(low, "regexp:"), strings.HasPrefix(low, "dotless:"):
+		if _, derr := geodata.ParseDomainRule(tok, geodata.Domain_Domain); derr != nil {
+			return "", "", "", fmt.Errorf("некорректное правило %s", tok)
+		}
+		return tok, "", "", nil
+	default:
+		clean := strings.TrimPrefix(strings.ToLower(tok), ".")
+		if strings.HasPrefix(clean, "*.") {
+			clean = clean[2:]
+		}
+		clean = strings.TrimSuffix(clean, ".")
+		if !isPlausibleDomain(clean) {
+			return "", "", "", fmt.Errorf("некорректный домен %s", tok)
+		}
+		expr := "domain:" + clean
+		if _, derr := geodata.ParseDomainRule(expr, geodata.Domain_Domain); derr != nil {
+			return "", "", "", fmt.Errorf("некорректный домен %s", tok)
+		}
+		return expr, "", "", nil
+	}
+}
+
+func isPlausibleDomain(s string) bool {
+	if s == "" || len(s) > 253 || strings.ContainsAny(s, " \t\r\n/\\:@?#") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_' {
+			continue
+		}
+		if ch >= 0x80 {
+			continue
+		}
+		return false
+	}
+	return s[0] != '-' && s[len(s)-1] != '-' && !strings.Contains(s, "..")
+}
+
+// CheckDomainMatch returns the first active global route matching a domain/IP query.
 func CheckDomainMatch(st *State, listsDir, query string) (matchedRule, verdict string) {
+	if st == nil {
+		return "", ""
+	}
 	st.normalize()
 	return checkDomainMatch(st, listsDir, query)
 }
 
 func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict string) {
 	query = strings.ToLower(strings.TrimSpace(query))
-	if query == "" {
+	if query == "" || st == nil {
 		return "", ""
 	}
-	listsDir = EffectiveListsDir(listsDir)
-	_ = EnsureListsDir(listsDir)
-	os.Setenv("xray.location.asset", listsDir)
+	ConfigureRoutingEngine(st)
+	if !ensureRoutingEngineOpen() {
+		listsDir = EffectiveListsDir(listsDir)
+		_ = EnsureListsDir(listsDir)
+		os.Setenv("xray.location.asset", listsDir)
+	}
 
 	isIP := false
 	var parsedIP xnet.IP
@@ -567,30 +1056,30 @@ func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 	}
 
 	for _, rt := range st.Routes {
-		if !rt.On {
+		if !rt.On || rt.AllTraffic || rt.IsScoped() {
 			continue
 		}
-		if rt.Kind == "preset" {
-			switch rt.PresetID {
-			case "ads":
-				if matchDomainExpr("ext:ads.dat:ADS", query, isIP) {
-					return "Реклама и трекеры", "block"
-				}
-			case "ru":
-				if matchDomainExpr("ext:ru.dat:RU", query, isIP) || (isIP && matchIPExpr("ext:ru-ip.dat:RU", parsedIP)) {
-					return "Российские сайты", "direct"
-				}
-			case "refilter":
-				if matchDomainExpr("ext:refilter.dat:REFILTER", query, isIP) || (isIP && matchIPExpr("ext:refilter-ip.dat:REFILTER", parsedIP)) {
-					return "Заблокировано в РФ (Re-filter)", "proxy"
-				}
-			}
+		tokens := rt.EffectiveTokens()
+		if len(tokens) == 0 {
 			continue
 		}
-		for _, part := range splitRouteTargets(rt.Target) {
-			if matchSingleTarget(part, query, isIP, parsedIP, listsDir) {
-				return rt.Target, rt.Out
+		matched := false
+		for _, tok := range tokens {
+			domExpr, ipExpr, _, err := ClassifyRouteToken(tok)
+			if err != nil {
+				continue
 			}
+			if !isIP && domExpr != "" && matchDomainExpr(domExpr, query, false) {
+				matched = true
+				break
+			}
+			if isIP && ipExpr != "" && matchIPExpr(ipExpr, parsedIP) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			return rt.DisplayTitle(), st.RouteVerdictLabel(rt)
 		}
 	}
 	return "", ""
@@ -598,19 +1087,26 @@ func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 
 // InspectMatchingLists checks which micro-lists match a connection's domain and IP for details modal.
 func InspectMatchingLists(listsDir, domain, dstIP string) string {
-	listsDir = EffectiveListsDir(listsDir)
-	_ = EnsureListsDir(listsDir)
-	os.Setenv("xray.location.asset", listsDir)
+	geoHook := ensureRoutingEngineOpen()
+	if !geoHook {
+		listsDir = EffectiveListsDir(listsDir)
+		_ = EnsureListsDir(listsDir)
+		os.Setenv("xray.location.asset", listsDir)
+	}
 
 	var hits []string
 	d := strings.ToLower(strings.TrimSpace(domain))
 	if d != "" {
+		refExpr, ruExpr, adsExpr := "ext:refilter.dat:REFILTER", "ext:ru.dat:RU", "ext:ads.dat:ADS"
+		if geoHook {
+			refExpr, ruExpr, adsExpr = "geosite:refilter", "geosite:ru-direct", "geosite:ads"
+		}
 		for _, chk := range []struct{ expr, label string }{
-			{"ext:refilter.dat:REFILTER", "refilter"},
-			{"ext:ru.dat:RU", "ru"},
-			{"ext:ads.dat:ADS", "ads"},
+			{refExpr, "refilter"},
+			{ruExpr, "ru"},
+			{adsExpr, "ads"},
 			{"geosite:youtube", "geosite:youtube"},
-			{"geosite:openai", "geosite:openai"},
+			{"geosite:ai", "geosite:ai"},
 			{"geosite:discord", "geosite:discord"},
 			{"geosite:telegram", "geosite:telegram"},
 			{"geosite:meta", "geosite:meta"},
@@ -623,10 +1119,24 @@ func InspectMatchingLists(listsDir, domain, dstIP string) string {
 	}
 	if addr, err := netip.ParseAddr(strings.TrimSpace(dstIP)); err == nil {
 		ip := xnet.IP(addr.AsSlice())
-		for _, chk := range []struct{ expr, label string }{
-			{"ext:ru-ip.dat:RU", "geoip:ru"},
+		ruIPExpr := "ext:ru-ip.dat:RU"
+		if geoHook {
+			ruIPExpr = "geoip:ru"
+		}
+		ipChecks := []struct{ expr, label string }{
+			{ruIPExpr, "geoip:ru"},
 			{"geoip:telegram", "geoip:telegram"},
-		} {
+		}
+		if geoHook {
+			ipChecks = append(ipChecks,
+				struct{ expr, label string }{"geoip:aws", "geoip:aws"},
+				struct{ expr, label string }{"geoip:cloudflare", "geoip:cloudflare"},
+				struct{ expr, label string }{"geoip:discord", "geoip:discord"},
+				struct{ expr, label string }{"geoip:whatsapp", "geoip:whatsapp"},
+				struct{ expr, label string }{"geoip:steam", "geoip:steam"},
+			)
+		}
+		for _, chk := range ipChecks {
 			if matchIPExpr(chk.expr, ip) {
 				hits = append(hits, chk.label)
 			}
@@ -638,27 +1148,6 @@ func InspectMatchingLists(listsDir, domain, dstIP string) string {
 	return strings.Join(hits, ", ")
 }
 
-func matchSingleTarget(target, query string, isIP bool, ip xnet.IP, listsDir string) bool {
-	target = strings.TrimSpace(target)
-	if isIPRuleSyntax(target) {
-		if !isIP {
-			return false
-		}
-		return matchIPExpr(target, ip)
-	}
-	if isIP {
-		return false
-	}
-	if strings.HasPrefix(target, "geosite:") {
-		EnsureGeoSiteCode(listsDir, strings.TrimPrefix(target, "geosite:"))
-	}
-	expr := target
-	if !strings.Contains(expr, ":") {
-		expr = "domain:" + strings.TrimPrefix(expr, ".")
-	}
-	return matchDomainExpr(expr, query, false)
-}
-
 var (
 	matcherCacheMu sync.RWMutex
 	domMatcherMap  = map[string]geodata.DomainMatcher{}
@@ -666,6 +1155,9 @@ var (
 )
 
 func exprAssetStamp(expr string) string {
+	if ext.Default != nil && ext.Default.Ready() {
+		return "mem"
+	}
 	dir := os.Getenv("xray.location.asset")
 	var fname string
 	switch {
@@ -718,6 +1210,24 @@ func matchDomainExpr(expr, domain string, isIP bool) bool {
 	return m.MatchAny(domain)
 }
 
+func splitIPExprs(expr string) []string {
+	if !strings.Contains(expr, ",") {
+		s := strings.TrimSpace(expr)
+		if s == "" {
+			return nil
+		}
+		return []string{s}
+	}
+	parts := strings.Split(expr, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func matchIPExpr(expr string, ip xnet.IP) bool {
 	key := expr + "|" + exprAssetStamp(expr)
 	matcherCacheMu.RLock()
@@ -727,7 +1237,7 @@ func matchIPExpr(expr string, ip xnet.IP) bool {
 		return cached.Match(ip)
 	}
 
-	ir, err := geodata.ParseIPRules([]string{expr})
+	ir, err := geodata.ParseIPRules(splitIPExprs(expr))
 	if err != nil || len(ir) == 0 {
 		return false
 	}
@@ -746,8 +1256,16 @@ func matchIPExpr(expr string, ip xnet.IP) bool {
 
 func isIPRuleSyntax(s string) bool {
 	s = strings.TrimPrefix(s, "!")
-	if strings.HasPrefix(s, "geoip:") || strings.HasPrefix(s, "ext-ip:") {
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "geoip:") || strings.HasPrefix(low, "ext-ip:") || strings.HasPrefix(low, "ip:") {
 		return true
+	}
+	if strings.HasPrefix(low, "ext:") {
+		if file, _, ok := strings.Cut(low[len("ext:"):], ":"); ok {
+			if file == "geoip.dat" || strings.HasSuffix(file, "-ip.dat") || strings.HasSuffix(file, "_ip.dat") {
+				return true
+			}
+		}
 	}
 	if _, err := netip.ParsePrefix(s); err == nil {
 		return true

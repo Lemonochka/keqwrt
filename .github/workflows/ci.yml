@@ -45,13 +45,17 @@ jobs:
                     lite/openwrt/xray-lite.init; do
             sh -n "$sf"
           done
+          node --check openwrt/files/www/luci-static/resources/keqwrt/i18n.js
           node --check openwrt/files/www/luci-static/resources/view/keqwrt.js
+          node --test test/luci.test.js test/openwrt-installer.test.js
+          python3 test/firewall_offline.py
 
       - name: Prepare core and run tests
         run: |
           bash tool/prepare-core.sh
+          bash test/prepare-core-guard.sh
           cd xray-src
-          go test -tags "lite,nolua,noquic,notun,noech,nobrowserdialer,noroots" ./lite/keqwrt
+          go test -tags "lite,nolua,noquic,notun,noech,nobrowserdialer,noroots" ./lite/keqwrt ./common/serial/ext
 
       - name: Build sample router packages
         run: |

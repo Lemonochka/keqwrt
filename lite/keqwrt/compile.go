@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -57,6 +58,7 @@ import (
 
 type CompileOptions struct {
 	ListsDir    string
+	SockPath    string
 	UseRedirect bool // fallback when kmod-nft-tproxy is unavailable
 }
 
@@ -81,11 +83,12 @@ func CompileConfigFile(st *State, outPath string, opt CompileOptions) error {
 
 func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 	st.normalize()
-	listsDir := EffectiveListsDir(opt.ListsDir)
-	if err := EnsureListsDir(listsDir); err != nil {
+	if err := validateProxyDNS(st.DnsProxy); err != nil {
 		return nil, err
 	}
-	os.Setenv("xray.location.asset", listsDir)
+	if opt.SockPath != "" {
+		ApplyPingsCache(st, opt.SockPath)
+	}
 
 	srv := st.ActiveServer()
 	if srv == nil || srv.Dead {
@@ -106,6 +109,14 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 		return nil, errors.New("нет ни одного сервера: добавьте подписку или ссылку")
 	}
 
+	// Configure the provider for the server selected after failover.
+	ConfigureRoutingEngine(st)
+	listsDir := EffectiveListsDir(opt.ListsDir)
+	if err := EnsureListsDir(listsDir); err != nil {
+		return nil, err
+	}
+	os.Setenv("xray.location.asset", listsDir)
+
 	proxyOut, err := buildServerOutboundWithStrategy("proxy", srv, st.routeIPv6())
 	if err != nil {
 		return nil, err
@@ -113,9 +124,21 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 	directOut := buildDirectOutbound("direct", st.routeIPv6())
 	blockOut := buildBlockOutbound("block")
 
+	var extraOuts []*core.OutboundHandlerConfig
+	validExtraTags := map[string]bool{}
+	for _, extraSrv := range collectExtraOutboundServers(st) {
+		tag := "srv_" + extraSrv.ID
+		outCfg, berr := buildServerOutboundWithStrategy(tag, extraSrv, st.routeIPv6())
+		if berr != nil {
+			continue
+		}
+		extraOuts = append(extraOuts, outCfg)
+		validExtraTags[tag] = true
+	}
+
 	dnsApp, blockDomainRules := buildDNSAndRoutingInputs(st, srv, listsDir)
-	dnsOut := buildDNSOutbound("dns-out", blockDomainRules, st.DnsDirect)
-	routerApp := buildRouterConfig(st, srv, listsDir)
+	dnsOut := buildDNSOutbound("dns-out", blockDomainRules, st.DnsDirect, dnsApp)
+	routerApp := buildRouterConfigWithExtras(st, srv, listsDir, validExtraTags)
 
 	tproxyMode := internet.SocketConfig_TProxy
 	tproxyNets := []xnet.Network{xnet.Network_TCP, xnet.Network_UDP}
@@ -156,8 +179,38 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 			serial.ToTypedMessage(routerApp),
 		},
 		Inbound:  inbounds,
-		Outbound: []*core.OutboundHandlerConfig{proxyOut, directOut, blockOut, dnsOut},
+		Outbound: append([]*core.OutboundHandlerConfig{proxyOut, directOut, blockOut, dnsOut}, extraOuts...),
 	}, nil
+}
+
+func collectExtraOutboundServers(st *State) []*ServerNode {
+	if st == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []*ServerNode
+	addID := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		if srv := st.FindServer(id); srv != nil {
+			seen[id] = true
+			out = append(out, srv)
+		}
+	}
+	for _, rt := range st.Routes {
+		if rt.On && rt.Out == "server" && rt.ServerID != "" {
+			addID(rt.ServerID)
+		}
+	}
+	for _, rawMode := range st.DevModes {
+		mode, sid := parseDevModeValue(rawMode)
+		if mode == "server" && sid != "" {
+			addID(sid)
+		}
+	}
+	return out
 }
 
 func buildDokodemoInbound(tag string, port uint16, nets []xnet.Network, mode internet.SocketConfig_TProxyMode, sniff bool) *core.InboundHandlerConfig {
@@ -241,6 +294,7 @@ func buildBlockOutbound(tag string) *core.OutboundHandlerConfig {
 			Firewall: []*freedom.FirewallConfig{
 				{
 					Action:   freedom.RuleAction_Block,
+					Delay:    &freedom.Range{Min: 0, Max: 0},
 					LogLevel: &lvl,
 				},
 			},
@@ -279,24 +333,23 @@ func buildLocalLANRules() []*geodata.DomainRule {
 	return out
 }
 
-func buildDNSOutbound(tag string, blockDomains []*geodata.DomainRule, rawDirectDNS string) *core.OutboundHandlerConfig {
+func buildDNSOutbound(tag string, blockDomains []*geodata.DomainRule, rawDirectDNS string, plan *appdns.Config) *core.OutboundHandlerConfig {
 	var rules []*proxydns.DNSRuleConfig
-	rewriteIP := []byte{1, 1, 1, 1}
+	// dns-out умеет пересылать напрямую только обычный UDP, зашифрованный адрес молча подменять сторонним UDP нельзя
+	rewriteIP := []byte{127, 0, 0, 1}
+	ep := resolveDirectDNSEndpoint(rawDirectDNS)
+	ip := ep.GetAddress().GetIp()
+	canForward := len(ip) != 0
 	if hasLocalRouterDNS() {
-		rewriteIP = []byte{127, 0, 0, 1}
+		canForward = canForward || strings.EqualFold(ep.GetAddress().GetDomain(), "localhost")
 		if lanRules := buildLocalLANRules(); len(lanRules) > 0 {
 			rules = append(rules, &proxydns.DNSRuleConfig{
 				Action: proxydns.RuleAction_Direct,
 				Domain: lanRules,
 			})
 		}
-	} else {
-		ep := resolveDirectDNSEndpoint(rawDirectDNS)
-		if ep != nil && ep.Address != nil {
-			if ip4 := net.IP(ep.Address.GetIp()).To4(); ip4 != nil {
-				rewriteIP = []byte(ip4)
-			}
-		}
+	} else if canForward {
+		rewriteIP = ip
 	}
 	if len(blockDomains) > 0 {
 		rules = append(rules, &proxydns.DNSRuleConfig{
@@ -305,12 +358,23 @@ func buildDNSOutbound(tag string, blockDomains []*geodata.DomainRule, rawDirectD
 			RCode:  3, // NXDOMAIN
 		})
 	}
-	// Hijack A/AAAA into app/dns; drop HTTPS/SVCB (type 65) to prevent ECH/DoH hint leaks; forward MX/TXT/SRV/PTR.
+	// перехват обслуживает A и AAAA, на SVCB (64) и HTTPS (65) отдаём пустой ответ, остальные типы для прокси-зон закрываем REFUSED
 	rules = append(rules,
 		&proxydns.DNSRuleConfig{Action: proxydns.RuleAction_Hijack, QType: []int32{1, 28}},
-		&proxydns.DNSRuleConfig{Action: proxydns.RuleAction_Return, QType: []int32{65}, RCode: 0},
-		&proxydns.DNSRuleConfig{Action: proxydns.RuleAction_Direct},
+		&proxydns.DNSRuleConfig{Action: proxydns.RuleAction_Return, QType: []int32{64, 65}},
 	)
+	for _, ns := range plan.NameServer {
+		rule := &proxydns.DNSRuleConfig{
+			Domain: ns.Domain,
+			Action: proxydns.RuleAction_Return,
+			RCode:  5,
+		}
+		if ns.Tag == "dns-direct" && canForward {
+			rule.Action = proxydns.RuleAction_Direct
+			rule.RCode = 0
+		}
+		rules = append(rules, rule)
+	}
 	return &core.OutboundHandlerConfig{
 		Tag: tag,
 		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
@@ -329,12 +393,23 @@ func buildDNSOutbound(tag string, blockDomains []*geodata.DomainRule, rawDirectD
 	}
 }
 
-// HotReloadRoutingAndDNS updates DNS rules, ad-blocking DNS outbound and router rules in-place without restarting Xray.
+// HotReloadRoutingAndDNS updates DNS rules, ad-blocking DNS outbound, secondary server outbounds, and router rules in-place without restarting Xray.
 func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) error {
+	return HotReloadRoutingAndDNSWithSock(inst, st, listsDir, "")
+}
+
+func HotReloadRoutingAndDNSWithSock(inst *core.Instance, st *State, listsDir, sockPath string) error {
 	if inst == nil || st == nil {
 		return errors.New("hot-reload: nil instance or state")
 	}
 	st.normalize()
+	if err := validateProxyDNS(st.DnsProxy); err != nil {
+		return err
+	}
+	if sockPath != "" {
+		ApplyPingsCache(st, sockPath)
+	}
+	ConfigureRoutingEngine(st)
 	listsDir = EffectiveListsDir(listsDir)
 	if err := EnsureListsDir(listsDir); err != nil {
 		return err
@@ -346,9 +421,19 @@ func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) err
 		srv = st.BestOrFirstServer()
 	}
 
+	validExtraTags := map[string]bool{}
+	extraCfgs := map[string]*core.OutboundHandlerConfig{}
+	for _, extraSrv := range collectExtraOutboundServers(st) {
+		tag := "srv_" + extraSrv.ID
+		if outCfg, berr := buildServerOutboundWithStrategy(tag, extraSrv, st.routeIPv6()); berr == nil {
+			extraCfgs[tag] = outCfg
+			validExtraTags[tag] = true
+		}
+	}
+
 	dnsApp, blockDomainRules := buildDNSAndRoutingInputs(st, srv, listsDir)
-	dnsOutCfg := buildDNSOutbound("dns-out", blockDomainRules, st.DnsDirect)
-	routerCfg := buildRouterConfig(st, srv, listsDir)
+	dnsOutCfg := buildDNSOutbound("dns-out", blockDomainRules, st.DnsDirect, dnsApp)
+	routerCfg := buildRouterConfigWithExtras(st, srv, listsDir, validExtraTags)
 
 	if dc, ok := inst.GetFeature(fdns.ClientType()).(*appdns.DNS); ok && dc != nil {
 		if err := dc.Reload(dnsApp); err != nil {
@@ -358,14 +443,14 @@ func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) err
 
 	ctx := context.Background()
 	if ohm, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && ohm != nil {
-		replaceOutbound := func(tag string, cfg *core.OutboundHandlerConfig) {
+		replaceOutbound := func(tag string, cfg *core.OutboundHandlerConfig) bool {
 			raw, err := core.CreateObject(inst, cfg)
 			if err != nil {
-				return
+				return false
 			}
 			h, ok := raw.(outbound.Handler)
 			if !ok {
-				return
+				return false
 			}
 			old := ohm.GetHandler(tag)
 			_ = ohm.RemoveHandler(ctx, tag)
@@ -373,14 +458,35 @@ func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) err
 				if old != nil {
 					_ = ohm.AddHandler(ctx, old)
 				}
-				return
+				return false
 			}
 			if old != nil {
 				go func() { _ = old.Close() }()
 			}
+			return true
 		}
-		replaceOutbound("dns-out", dnsOutCfg)
-		replaceOutbound("direct", buildDirectOutbound("direct", st.routeIPv6()))
+		if !replaceOutbound("dns-out", dnsOutCfg) {
+			return errors.New("hot-reload: failed to replace dns-out")
+		}
+		if !replaceOutbound("direct", buildDirectOutbound("direct", st.routeIPv6())) {
+			return errors.New("hot-reload: failed to replace direct")
+		}
+		for tag, cfg := range extraCfgs {
+			if !replaceOutbound(tag, cfg) {
+				delete(validExtraTags, tag)
+			}
+		}
+		for _, h := range ohm.ListHandlers(ctx) {
+			if h == nil {
+				continue
+			}
+			t := h.Tag()
+			if strings.HasPrefix(t, "srv_") && !validExtraTags[t] {
+				_ = ohm.RemoveHandler(ctx, t)
+				old := h
+				go func() { _ = old.Close() }()
+			}
+		}
 	}
 
 	if rt, ok := inst.GetFeature(routing.RouterType()).(*approuter.Router); ok && rt != nil {
@@ -389,6 +495,14 @@ func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) err
 		}
 	}
 	return nil
+}
+
+func buildProxySenderSettings(stream *internet.StreamConfig, srv *ServerNode, ipv6 bool) *serial.TypedMessage {
+	sc := &proxyman.SenderConfig{StreamSettings: stream}
+	if srv != nil && srv.NamesFallback {
+		sc.TargetStrategy = serverDomainStrategy(ipv6)
+	}
+	return serial.ToTypedMessage(sc)
 }
 
 func buildServerOutbound(tag string, srv *ServerNode) (*core.OutboundHandlerConfig, error) {
@@ -455,6 +569,7 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 			Host: firstNonEmpty(srv.XHTTPHost, srv.SNI),
 			Path: firstNonEmpty(srv.XHTTPPath, "/"),
 			Mode: firstNonEmpty(srv.XHTTPMode, "auto"),
+			Xmux: defaultXHTTPXmux(),
 		}
 		applyXHTTPExtra(shCfg, srv.XHTTPExtra)
 		stream.TransportSettings = append(stream.TransportSettings, &internet.TransportConfig{
@@ -570,7 +685,7 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 	}
 	return &core.OutboundHandlerConfig{
 		Tag:            tag,
-		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: stream}),
+		SenderSettings: buildProxySenderSettings(stream, srv, ipv6),
 		ProxySettings:  serial.ToTypedMessage(outCfg),
 	}, nil
 }
@@ -640,7 +755,7 @@ func buildHy2Outbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundHan
 	}
 	return &core.OutboundHandlerConfig{
 		Tag:            tag,
-		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: stream}),
+		SenderSettings: buildProxySenderSettings(stream, srv, ipv6),
 		ProxySettings:  serial.ToTypedMessage(outCfg),
 	}, nil
 }
@@ -702,7 +817,7 @@ func buildAWGOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundHan
 	}
 	return &core.OutboundHandlerConfig{
 		Tag:            tag,
-		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: stream}),
+		SenderSettings: buildProxySenderSettings(stream, srv, ipv6),
 		ProxySettings:  serial.ToTypedMessage(dev),
 	}, nil
 }
@@ -779,6 +894,14 @@ func buildLegacyKCPMasks(headerType, seed string) ([]*serial.TypedMessage, error
 	return out, nil
 }
 
+func defaultXHTTPXmux() *splithttp.XmuxConfig {
+	return &splithttp.XmuxConfig{
+		MaxConnections:   &splithttp.RangeConfig{From: 4, To: 4},
+		HMaxRequestTimes: &splithttp.RangeConfig{From: 600, To: 900},
+		HMaxReusableSecs: &splithttp.RangeConfig{From: 1800, To: 3000},
+	}
+}
+
 func applyXHTTPExtra(cfg *splithttp.Config, raw string) {
 	if strings.TrimSpace(raw) == "" {
 		return
@@ -805,7 +928,11 @@ func applyXHTTPExtra(cfg *splithttp.Config, raw string) {
 	if f, ok := m["scMaxBufferedPosts"].(float64); ok && f > 0 {
 		cfg.ScMaxBufferedPosts = int64(f)
 	}
-	if xm, ok := m["xmux"].(map[string]interface{}); ok && xm != nil {
+	if xm, ok := m["xmux"].(map[string]interface{}); ok && len(xm) > 0 {
+		_, hasConc := xm["maxConcurrency"]
+		_, hasConn := xm["maxConnections"]
+		_, hasHReq := xm["hMaxRequestTimes"]
+		_, hasHSec := xm["hMaxReusableSecs"]
 		xc := &splithttp.XmuxConfig{
 			MaxConcurrency:   parseSplitHTTPRange(xm["maxConcurrency"]),
 			MaxConnections:   parseSplitHTTPRange(xm["maxConnections"]),
@@ -815,6 +942,18 @@ func applyXHTTPExtra(cfg *splithttp.Config, raw string) {
 		}
 		if f, ok := xm["hKeepAlivePeriod"].(float64); ok && f > 0 {
 			xc.HKeepAlivePeriod = int64(f)
+		}
+		// maxConnections и maxConcurrency в xray взаимоисключающие
+		if xc.MaxConcurrency != nil && xc.MaxConcurrency.To > 0 {
+			xc.MaxConnections = nil
+		} else if !hasConc && !hasConn {
+			xc.MaxConnections = &splithttp.RangeConfig{From: 4, To: 4}
+		}
+		if !hasHReq {
+			xc.HMaxRequestTimes = &splithttp.RangeConfig{From: 600, To: 900}
+		}
+		if !hasHSec {
+			xc.HMaxReusableSecs = &splithttp.RangeConfig{From: 1800, To: 3000}
 		}
 		cfg.Xmux = xc
 	}
@@ -944,33 +1083,17 @@ func collectServerAddresses(st *State, active *ServerNode) []string {
 	return out
 }
 
-func routeDomainRules(rt RouteEntry, listsDir string) []*geodata.DomainRule {
-	if !rt.On {
-		return nil
-	}
-	if rt.Kind == "preset" {
-		switch rt.PresetID {
-		case "ads":
-			if dr := safeDomainRule("ext:ads.dat:ADS", listsDir); dr != nil {
-				return []*geodata.DomainRule{dr}
-			}
-		case "ru":
-			if dr := safeDomainRule("ext:ru.dat:RU", listsDir); dr != nil {
-				return []*geodata.DomainRule{dr}
-			}
-		case "refilter":
-			if dr := safeDomainRule("ext:refilter.dat:REFILTER", listsDir); dr != nil {
-				return []*geodata.DomainRule{dr}
-			}
-		}
+func routeDomainRules(rt RouteEntry, _ string) []*geodata.DomainRule {
+	if !rt.On || rt.AllTraffic || rt.IsScoped() {
 		return nil
 	}
 	var out []*geodata.DomainRule
-	for _, part := range splitRouteTargets(rt.Target) {
-		if isIPRuleSyntax(part) {
+	for _, tok := range rt.EffectiveTokens() {
+		domExpr, _, _, err := ClassifyRouteToken(tok)
+		if err != nil || domExpr == "" {
 			continue
 		}
-		if dr := safeDomainRule(part, listsDir); dr != nil {
+		if dr, derr := geodata.ParseDomainRule(domExpr, geodata.Domain_Domain); derr == nil && dr != nil {
 			out = append(out, dr)
 		}
 	}
@@ -989,16 +1112,87 @@ func splitRouteTargets(raw string) []string {
 	return out
 }
 
-func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*appdns.Config, []*geodata.DomainRule) {
-	var serverDirectDomains, blockDomains []*geodata.DomainRule
+var builtinDoHBootstrapIPs = map[string][]string{
+	"cloudflare-dns.com":        {"1.1.1.1", "1.0.0.1"},
+	"one.one.one.one":           {"1.1.1.1", "1.0.0.1"},
+	"dns.google":                {"8.8.8.8", "8.8.4.4"},
+	"dns.quad9.net":             {"9.9.9.9", "149.112.112.112"},
+	"dns.adguard-dns.com":       {"94.140.14.14", "94.140.15.15"},
+	"common.dot.dns.yandex.net": {"77.88.8.8", "77.88.8.1"},
+}
 
-	// All configured proxy server hostnames resolve directly so hot-swapping never loops DNS.
-	for _, addr := range collectServerAddresses(st, srv) {
-		if net.ParseIP(addr) == nil {
-			if dr, err := geodata.ParseDomainRule("full:"+strings.ToLower(addr), geodata.Domain_Full); err == nil {
-				serverDirectDomains = append(serverDirectDomains, dr)
+func buildDNSStaticHosts() []*appdns.Config_HostMapping {
+	var out []*appdns.Config_HostMapping
+	for _, host := range []string{
+		"cloudflare-dns.com",
+		"one.one.one.one",
+		"dns.google",
+		"dns.quad9.net",
+		"dns.adguard-dns.com",
+		"common.dot.dns.yandex.net",
+	} {
+		dr, err := geodata.ParseDomainRule("full:"+host, geodata.Domain_Full)
+		if err != nil || dr == nil {
+			continue
+		}
+		var ipBytes [][]byte
+		for _, ipStr := range builtinDoHBootstrapIPs[host] {
+			if ip4 := net.ParseIP(ipStr).To4(); ip4 != nil {
+				ipBytes = append(ipBytes, []byte(ip4))
 			}
 		}
+		out = append(out, &appdns.Config_HostMapping{
+			Domain: dr,
+			Ip:     ipBytes,
+		})
+	}
+	return out
+}
+
+func extractCustomDoHHostname(raw string) string {
+	v := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(v), "https://") && !strings.HasPrefix(strings.ToLower(v), "h2c://") {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return ""
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" || net.ParseIP(h) != nil {
+		return ""
+	}
+	if _, ok := builtinDoHBootstrapIPs[h]; ok {
+		return ""
+	}
+	return h
+}
+
+const (
+	defaultDNSTimeoutMs       = 2500
+	defaultDNSServeExpiredTTL = 3600
+)
+
+func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*appdns.Config, []*geodata.DomainRule) {
+	var serverDirectDomains, blockDomains []*geodata.DomainRule
+	seenDirectHost := map[string]bool{}
+	addDirectHost := func(host string) {
+		host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+		if host == "" || net.ParseIP(host) != nil || seenDirectHost[host] {
+			return
+		}
+		seenDirectHost[host] = true
+		if dr, err := geodata.ParseDomainRule("full:"+host, geodata.Domain_Full); err == nil {
+			serverDirectDomains = append(serverDirectDomains, dr)
+		}
+	}
+
+	// All configured proxy server hostnames (and custom DoH hostnames) resolve directly so hot-swapping or TargetStrategy never loops DNS.
+	for _, addr := range collectServerAddresses(st, srv) {
+		addDirectHost(addr)
+	}
+	if customDoH := extractCustomDoHHostname(st.DnsProxy); customDoH != "" {
+		addDirectHost(customDoH)
 	}
 
 	type dnsGroup struct {
@@ -1007,9 +1201,20 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 	}
 	var groups []dnsGroup
 
+	final := st.FinalOut
 	for _, rt := range st.Routes {
 		if !rt.On {
 			continue
+		}
+		switch rt.Out {
+		case "proxy", "server", "direct", "block":
+		default:
+			continue // same as buildRouterConfigWithExtras
+		}
+		// первый безусловный маршрут на весь трафик перекрывает все доменные правила ниже
+		if rt.AllTraffic && !rt.IsScoped() {
+			final = rt.Out
+			break
 		}
 		drs := routeDomainRules(rt, listsDir)
 		if len(drs) == 0 {
@@ -1020,7 +1225,7 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 			continue
 		}
 		side := "direct"
-		if rt.Out == "proxy" {
+		if rt.Out == "proxy" || rt.Out == "server" {
 			side = "proxy"
 		}
 		if len(groups) > 0 && groups[len(groups)-1].out == side {
@@ -1041,14 +1246,17 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 	var servers []*appdns.NameServer
 	var pid uint32 = 1
 
+	// Xray собирает все совпавшие резолверы по порядку: FinalQuery закрывает группу и не пускает AAAA NODATA в мёртвый прокси
 	if len(serverDirectDomains) > 0 {
 		servers = append(servers, &appdns.NameServer{
 			Id:            "ns-srv-direct",
 			Address:       directNSAddr,
 			Domain:        serverDirectDomains,
 			SkipFallback:  true,
+			FinalQuery:    true,
 			QueryStrategy: qs,
 			Tag:           "dns-direct",
+			TimeoutMs:     defaultDNSTimeoutMs,
 			PolicyID:      pid,
 		})
 		pid++
@@ -1065,20 +1273,22 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 			Address:       nsAddr,
 			Domain:        g.domains,
 			SkipFallback:  true,
+			FinalQuery:    true,
 			QueryStrategy: qs,
 			Tag:           nsTag,
+			TimeoutMs:     defaultDNSTimeoutMs,
 			PolicyID:      pid,
 		})
 		pid++
 	}
 
-	// Default fallback nameserver follows FinalOut so unmatched domains don't leak DNS when FinalOut=proxy.
-	if st.FinalOut == "proxy" {
+	if final != "direct" {
 		servers = append(servers, &appdns.NameServer{
 			Id:            "ns-default",
 			Address:       proxyNSAddr,
 			QueryStrategy: qs,
 			Tag:           "dns-proxy",
+			TimeoutMs:     defaultDNSTimeoutMs,
 			PolicyID:      pid,
 		})
 	} else {
@@ -1087,14 +1297,18 @@ func buildDNSAndRoutingInputs(st *State, srv *ServerNode, listsDir string) (*app
 			Address:       directNSAddr,
 			QueryStrategy: qs,
 			Tag:           "dns-direct",
+			TimeoutMs:     defaultDNSTimeoutMs,
 			PolicyID:      pid,
 		})
 	}
 
 	return &appdns.Config{
-		Tag:           "dns-internal",
-		QueryStrategy: qs,
-		NameServer:    servers,
+		Tag:             "dns-internal",
+		QueryStrategy:   qs,
+		ServeStale:      true,
+		ServeExpiredTTL: defaultDNSServeExpiredTTL,
+		StaticHosts:     buildDNSStaticHosts(),
+		NameServer:      servers,
 	}, blockDomains
 }
 
@@ -1120,6 +1334,22 @@ func resolveDirectDNSEndpoint(raw string) *xnet.Endpoint {
 	}
 }
 
+// localhost и +local в Xray идут мимо диспетчера и игнорируют тег dns-proxy
+func validateProxyDNS(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" || net.ParseIP(v) != nil {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return errors.New("dnsProxy: некорректный адрес DNS")
+	}
+	if strings.EqualFold(u.String(), "localhost") || strings.HasSuffix(strings.ToLower(u.Scheme), "+local") {
+		return errors.New("dnsProxy: localhost и +local обходят прокси; укажите IP или DNS без +local")
+	}
+	return nil
+}
+
 func resolveProxyDNSEndpoint(raw string) *xnet.Endpoint {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -1127,7 +1357,7 @@ func resolveProxyDNSEndpoint(raw string) *xnet.Endpoint {
 	}
 	if ip := net.ParseIP(v); ip != nil {
 		// Use TCP DNS over tunnel when user enters a bare IP like 1.1.1.1 (works over raw VLESS without UDP).
-		v = "tcp://" + ip.String() + ":53"
+		v = "tcp://" + net.JoinHostPort(ip.String(), "53")
 	}
 	return &xnet.Endpoint{
 		Network: xnet.Network_UDP,
@@ -1137,6 +1367,14 @@ func resolveProxyDNSEndpoint(raw string) *xnet.Endpoint {
 }
 
 func buildRouterConfig(st *State, srv *ServerNode, listsDir string) *approuter.Config {
+	valid := map[string]bool{}
+	for _, extra := range collectExtraOutboundServers(st) {
+		valid["srv_"+extra.ID] = true
+	}
+	return buildRouterConfigWithExtras(st, srv, listsDir, valid)
+}
+
+func buildRouterConfigWithExtras(st *State, srv *ServerNode, _ string, validExtraTags map[string]bool) *approuter.Config {
 	var rules []*approuter.RoutingRule
 
 	rules = append(rules,
@@ -1189,11 +1427,40 @@ func buildRouterConfig(st *State, srv *ServerNode, listsDir string) *approuter.C
 		},
 	)
 
-	if privIP, err := geodata.ParseIPRules([]string{"ext:geoip.dat:PRIVATE"}); err == nil {
+	if privIP, err := geodata.ParseIPRules([]string{"geoip:private"}); err == nil {
 		rules = append(rules, &approuter.RoutingRule{
 			RuleTag:   "Локальная сеть",
 			Ip:        privIP,
 			TargetTag: &approuter.RoutingRule_Tag{Tag: "direct"},
+		})
+	}
+
+	resolveServerOut := func(serverID string) string {
+		tag := "srv_" + strings.TrimSpace(serverID)
+		if validExtraTags[tag] {
+			return tag
+		}
+		return "proxy"
+	}
+
+	// Per-device dedicated server bindings from the Devices tab.
+	for _, dev := range DiscoverLANDevices(st) {
+		if dev.Mode != "server" || dev.ServerID == "" || dev.IP == "" {
+			continue
+		}
+		srcRules, err := geodata.ParseIPRules([]string{dev.IP})
+		if err != nil || len(srcRules) == 0 {
+			continue
+		}
+		srvLabel := "Прокси"
+		if targetSrv := st.FindServer(dev.ServerID); targetSrv != nil && targetSrv.Name != "" {
+			srvLabel = targetSrv.Name
+		}
+		rules = append(rules, &approuter.RoutingRule{
+			RuleTag:   fmt.Sprintf("%s → %s", dev.Name, srvLabel),
+			SourceIp:  srcRules,
+			Networks:  []xnet.Network{xnet.Network_TCP, xnet.Network_UDP},
+			TargetTag: &approuter.RoutingRule_Tag{Tag: resolveServerOut(dev.ServerID)},
 		})
 	}
 
@@ -1202,69 +1469,96 @@ func buildRouterConfig(st *State, srv *ServerNode, listsDir string) *approuter.C
 		if !rt.On {
 			continue
 		}
-		out := rt.Out
-		if out != "proxy" && out != "direct" && out != "block" {
-			continue
-		}
-		if rt.Kind == "preset" {
-			switch rt.PresetID {
-			case "ads":
-				if dr := safeDomainRule("ext:ads.dat:ADS", listsDir); dr != nil {
-					rules = append(rules, &approuter.RoutingRule{
-						RuleTag:   "Реклама и трекеры",
-						Domain:    []*geodata.DomainRule{dr},
-						TargetTag: &approuter.RoutingRule_Tag{Tag: "block"},
-					})
-				}
-			case "ru":
-				if dr := safeDomainRule("ext:ru.dat:RU", listsDir); dr != nil {
-					rules = append(rules, &approuter.RoutingRule{
-						RuleTag:   "Российские сайты",
-						Domain:    []*geodata.DomainRule{dr},
-						TargetTag: &approuter.RoutingRule_Tag{Tag: "direct"},
-					})
-				}
-				if ipRules, err := geodata.ParseIPRules([]string{"ext:ru-ip.dat:RU"}); err == nil {
-					rules = append(rules, &approuter.RoutingRule{
-						RuleTag:   "Российские IP",
-						Ip:        ipRules,
-						TargetTag: &approuter.RoutingRule_Tag{Tag: "direct"},
-					})
-				}
-			case "refilter":
-				if dr := safeDomainRule("ext:refilter.dat:REFILTER", listsDir); dr != nil {
-					rules = append(rules, &approuter.RoutingRule{
-						RuleTag:   "Re-filter",
-						Domain:    []*geodata.DomainRule{dr},
-						TargetTag: &approuter.RoutingRule_Tag{Tag: "proxy"},
-					})
-				}
-				if ipRules, err := geodata.ParseIPRules([]string{"ext:refilter-ip.dat:REFILTER"}); err == nil {
-					rules = append(rules, &approuter.RoutingRule{
-						RuleTag:   "Re-filter IP",
-						Ip:        ipRules,
-						TargetTag: &approuter.RoutingRule_Tag{Tag: "proxy"},
-					})
-				}
-			}
+		var outTag string
+		switch rt.Out {
+		case "proxy", "direct", "block":
+			outTag = rt.Out
+		case "server":
+			outTag = resolveServerOut(rt.ServerID)
+		default:
 			continue
 		}
 
-		rTag := fmt.Sprintf("u%d:%s", i, rt.Target)
-		var doms []*geodata.DomainRule
-		var ipStrs []string
-		for _, part := range splitRouteTargets(rt.Target) {
-			if isIPRuleSyntax(part) {
-				ipStrs = append(ipStrs, part)
-			} else if dr := safeDomainRule(part, listsDir); dr != nil {
-				doms = append(doms, dr)
+		var srcRules []*geodata.IPRule
+		if len(rt.Devices) > 0 {
+			devIPs := ResolveDeviceTargetIPs(st, rt.Devices)
+			if len(devIPs) == 0 {
+				continue
+			}
+			parsedSrc, err := geodata.ParseIPRules(devIPs)
+			if err != nil || len(parsedSrc) == 0 {
+				continue
+			}
+			srcRules = parsedSrc
+		}
+
+		var portList *xnet.PortList
+		if strings.TrimSpace(rt.Ports) != "" {
+			portList = parseRoutePortList(rt.Ports)
+			if portList == nil {
+				continue
 			}
 		}
+
+		var nets []xnet.Network
+		switch rt.Network {
+		case "tcp":
+			nets = []xnet.Network{xnet.Network_TCP}
+		case "udp":
+			nets = []xnet.Network{xnet.Network_UDP}
+		}
+
+		rTag := rt.DisplayTitle()
+		if rt.Kind != "preset" {
+			rTag = fmt.Sprintf("u%d:%s", i, rt.DisplayTitle())
+		}
+
+		if rt.AllTraffic {
+			allNets := nets
+			if len(allNets) == 0 && len(srcRules) == 0 && portList == nil {
+				allNets = []xnet.Network{xnet.Network_TCP, xnet.Network_UDP}
+			}
+			rules = append(rules, &approuter.RoutingRule{
+				RuleTag:   rTag,
+				SourceIp:  srcRules,
+				PortList:  portList,
+				Networks:  allNets,
+				TargetTag: &approuter.RoutingRule_Tag{Tag: outTag},
+			})
+			continue
+		}
+
+		var doms []*geodata.DomainRule
+		var ipStrs []string
+		var protos []string
+		seenProto := map[string]bool{}
+		for _, tok := range rt.EffectiveTokens() {
+			domExpr, ipExpr, protoName, err := ClassifyRouteToken(tok)
+			if err != nil {
+				continue
+			}
+			if domExpr != "" {
+				if dr, derr := geodata.ParseDomainRule(domExpr, geodata.Domain_Domain); derr == nil && dr != nil {
+					doms = append(doms, dr)
+				}
+			}
+			if ipExpr != "" {
+				ipStrs = append(ipStrs, splitIPExprs(ipExpr)...)
+			}
+			if protoName != "" && !seenProto[protoName] {
+				seenProto[protoName] = true
+				protos = append(protos, protoName)
+			}
+		}
+
 		if len(doms) > 0 {
 			rules = append(rules, &approuter.RoutingRule{
 				RuleTag:   rTag,
 				Domain:    doms,
-				TargetTag: &approuter.RoutingRule_Tag{Tag: out},
+				SourceIp:  srcRules,
+				PortList:  portList,
+				Networks:  nets,
+				TargetTag: &approuter.RoutingRule_Tag{Tag: outTag},
 			})
 		}
 		if len(ipStrs) > 0 {
@@ -1272,34 +1566,81 @@ func buildRouterConfig(st *State, srv *ServerNode, listsDir string) *approuter.C
 				rules = append(rules, &approuter.RoutingRule{
 					RuleTag:   rTag,
 					Ip:        ipRules,
-					TargetTag: &approuter.RoutingRule_Tag{Tag: out},
+					SourceIp:  srcRules,
+					PortList:  portList,
+					Networks:  nets,
+					TargetTag: &approuter.RoutingRule_Tag{Tag: outTag},
 				})
 			}
+		}
+		if len(protos) > 0 {
+			rules = append(rules, &approuter.RoutingRule{
+				RuleTag:   rTag,
+				Protocol:  protos,
+				SourceIp:  srcRules,
+				PortList:  portList,
+				Networks:  nets,
+				TargetTag: &approuter.RoutingRule_Tag{Tag: outTag},
+			})
 		}
 	}
 
 	rules = append(rules, &approuter.RoutingRule{
-		RuleTag:   "Всё остальное",
+		RuleTag:   "final",
 		Networks:  []xnet.Network{xnet.Network_TCP, xnet.Network_UDP},
 		TargetTag: &approuter.RoutingRule_Tag{Tag: st.FinalOut},
 	})
 
-	// Xray rejects duplicate non-empty tags when one logical rule needs separate IP and domain rules.
+	// Xray rejects duplicate non-empty tags when one logical rule needs separate IP, domain, and protocol branches.
 	seenTags := make(map[string]int)
 	for _, rule := range rules {
 		if rule.RuleTag == "" {
 			continue
 		}
-		seenTags[rule.RuleTag]++
-		if n := seenTags[rule.RuleTag]; n > 1 {
-			rule.RuleTag = fmt.Sprintf("%s #%d", rule.RuleTag, n)
+		base := rule.RuleTag
+		for seenTags[rule.RuleTag] != 0 {
+			seenTags[base]++
+			rule.RuleTag = fmt.Sprintf("%s #%d", base, seenTags[base])
 		}
+		// Reserve generated names too: another preset may itself end in " #2".
+		seenTags[rule.RuleTag] = 1
 	}
 
 	return &approuter.Config{
 		DomainStrategy: approuter.Config_IpOnDemand,
 		Rule:           rules,
 	}
+}
+
+func parseRoutePortList(spec string) *xnet.PortList {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	var ranges []*xnet.PortRange
+	for _, part := range strings.FieldsFunc(spec, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' '
+	}) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			p1, e1 := strconv.Atoi(strings.TrimSpace(a))
+			p2, e2 := strconv.Atoi(strings.TrimSpace(b))
+			if e1 == nil && e2 == nil && p1 > 0 && p2 >= p1 && p2 <= 65535 {
+				ranges = append(ranges, &xnet.PortRange{From: uint32(p1), To: uint32(p2)})
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(part); err == nil && p > 0 && p <= 65535 {
+			ranges = append(ranges, &xnet.PortRange{From: uint32(p), To: uint32(p)})
+		}
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	return &xnet.PortList{Range: ranges}
 }
 
 func safeDomainRule(expr, listsDir string) *geodata.DomainRule {

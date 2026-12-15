@@ -25,12 +25,13 @@ Each release includes `SHA256SUMS` with the hash of every file. Releases are bui
 
 ## Features
 
-- Subscriptions by URL, servers from links and `.conf` files, latency checks and automatic server selection within a subscription
-- Routes through the tunnel, direct or blocked, matched by domain, IP address, subnet or built-in list
-- Separate mode for selected LAN devices: follow rules, always use the tunnel or bypass it
+- Subscriptions by URL with scheduled auto-refresh and custom titles, servers from links and `.conf` files, search and sorting, latency checks, automatic server selection within a subscription and exit IP check on demand
+- Routes through the tunnel, a secondary server, direct or blocked, matched by domain, IP address, subnet or built-in list, with optional conditions by LAN device, protocol and port
+- Separate mode for selected LAN devices (follow rules, always use the tunnel or bypass it) and manual entries for static-IP devices
+- To transfer subscriptions, servers and routes, choose **For router** in keqdroid, set a password, then import the `.keqwrt` file in LuCI over HTTPS. Restore older `.keqdroid` files in the app first. Router JSON backups are unencrypted.
 - Active connections list with the device and the rule applied to each one
-- Local DNS interception and traffic blocking on tunnel failure
-- Router-wide IPv6 switch under Settings → Tunnel, with restoration of the previous IPv6 settings
+- Local DNS interception, traffic blocking on tunnel failure and a router-wide IPv6 switch under Settings → Tunnel with restoration of the previous IPv6 settings
+- Updates from GitHub Releases under Settings → keqwrt update with SHA-256 verification
 
 ## Supported formats
 
@@ -50,7 +51,11 @@ scp -O install.sh keqwrt-<version>-arm64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 "sh /tmp/install.sh /tmp"
 ```
 
-The script installs the required packages (`ca-bundle`, `kmod-loop`, `kmod-nft-tproxy`, `kmod-nft-socket`) and adds Services → keqwrt to LuCI. When free flash space is below 6 MB, the core is placed in `/tmp` and `install.sh` has to be run again after a reboot. Settings in `/etc/keqwrt` are kept across firmware upgrades.
+Use OpenWrt 22.03+ and a router with at least 128 MB of RAM. Devices with 64 MB are unsupported. The installer and in-panel updater require Linux to report at least 98,304 KiB (96 MiB) in `MemTotal`; this allows for reserved RAM and is not a measurement of installed hardware. Direct apk/opkg installs bypass this check. The installer uses `flock`, adds Services → keqwrt to LuCI and attempts to install `ca-bundle`, `kmod-loop`, `kmod-nft-tproxy` and `kmod-nft-socket`.
+
+Reserve space for the actual SquashFS image (about 13–15 MiB in 0.2.2) plus at least 1 MiB for the UI and files. Dependencies and staging need extra space. The script does not count the old image as free. A board with only 8 MB total flash cannot store this core persistently. Only for a temporary installation with no persistent core, `KEQWRT_VOLATILE=1` allows fallback to `/tmp` if flash is short and there is sufficient RAM. This uses RAM until reboot; reinstall after restarting.
+
+Back up `/etc/keqwrt` before upgrading. In-panel rollback restores saved files, not package-manager transactions. If recovery or a package update fails and `/var/run/keqwrt-update/rb` remains, save it off the router **before reboot**, repair the installation (including apk/opkg if used) and verify operation before clearing the rescue directory. Manual `install.sh` does not perform transactional rollback.
 
 To include keqwrt in a custom image with OpenWrt ImageBuilder, extract `keqwrt-<version>-<arch>.tar.gz` into `files/` and pass `PACKAGES="luci ca-bundle kmod-loop kmod-nft-tproxy kmod-nft-socket" FILES="files/"`.
 
@@ -59,8 +64,9 @@ To include keqwrt in a custom image with OpenWrt ImageBuilder, extract `keqwrt-<
 keqwrt has no servers of its own and collects no usage statistics. The router connects to:
 
 - the subscriptions and servers you add;
+- `api.github.com` and `github.com` when checking or installing updates in Settings;
 - `raw.githubusercontent.com` when downloading enabled rule lists;
-- `connectivitycheck.gstatic.com` when testing servers;
+- `connectivitycheck.gstatic.com` when testing servers, and `www.cloudflare.com` or `1.1.1.1` when checking exit IP on click;
 - the DNS servers set in Settings (`1.1.1.1` and the ISP DNS by default);
 - `time.cloudflare.com` and `pool.ntp.org` (or `1.1.1.1` and `ya.ru` over HTTP when NTP is blocked) if the router starts with an unset clock.
 

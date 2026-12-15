@@ -6,13 +6,15 @@
 				"luci.keqwrt": [
 					"get_overview",
 					"get_language",
-				"update_status",
-				"check_update",
+					"update_status",
+					"check_update",
 					"get_router_ipv6",
 					"poll_status",
+					"probe_exit_ip",
 					"check_domain",
 					"connections",
 					"conn_detail",
+					"export_backup",
 					"logs"
 				]
 			}
@@ -25,7 +27,8 @@
 					"set_auto",
 					"add_input",
 					"refresh_sub",
-				"set_sub_hwid",
+					"set_sub_hwid",
+					"save_sub",
 					"del_sub",
 					"del_server",
 					"ping_servers",
@@ -33,14 +36,20 @@
 					"toggle_route",
 					"move_route",
 					"add_rule",
+					"save_route",
 					"cycle_rule",
 					"del_rule",
 					"set_device",
+					"save_device",
+					"del_device",
 					"set_settings",
+					"stage_backup",
+					"inspect_backup",
+					"import_backup",
 					"set_language",
 					"set_router_ipv6",
-				"update_lists",
-				"install_update"
+					"update_lists",
+					"install_update"
 				]
 			}
 		}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	appdns "github.com/xtls/xray-core/app/dns"
 	apppolicy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -44,6 +45,7 @@ import (
 	transhy "github.com/xtls/xray-core/transport/internet/hysteria"
 	transkcp "github.com/xtls/xray-core/transport/internet/kcp"
 	transtcp "github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
 	transtls "github.com/xtls/xray-core/transport/internet/tls"
 	transws "github.com/xtls/xray-core/transport/internet/websocket"
 )
@@ -682,4 +684,116 @@ func freeUDPPort(t *testing.T) int {
 	}
 	defer pc.Close()
 	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestXHTTPXmuxDefaultsAndDNSServeStale(t *testing.T) {
+	dir := t.TempDir()
+	listsDir := filepath.Join(dir, "lists")
+
+	extractSplitHTTP := func(t *testing.T, extra string) (*splithttp.Config, *appdns.Config) {
+		t.Helper()
+		srv, err := keqwrt.ParseServerURI("vless://5c7bd1be-afa2-47a6-ace3-e2ba79625a39@pl.example.com:443?type=xhttp&mode=auto&security=reality&sni=cdn.example.com&fp=firefox&pbk=XUTebPhnG_nc1Vmr-n9qSQmBLgMxJIcBkLvGY1X1uEk&sid=abc#Poland")
+		if err != nil {
+			t.Fatalf("parse xhttp: %v", err)
+		}
+		srv.XHTTPExtra = extra
+		st := keqwrt.DefaultState()
+		st.VpnOn = true
+		st.FinalOut = "proxy"
+		st.Subs[0].Servers = []keqwrt.ServerNode{srv}
+		st.ServerID = srv.ID
+
+		cfg, err := keqwrt.BuildCoreConfig(st, keqwrt.CompileOptions{ListsDir: listsDir})
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		inst, err := core.New(cfg)
+		if err != nil {
+			t.Fatalf("core.New failed: %v", err)
+		}
+		_ = inst.Close()
+
+		var shCfg *splithttp.Config
+		for _, ob := range cfg.Outbound {
+			if ob.Tag != "proxy" {
+				continue
+			}
+			scInst, err := ob.SenderSettings.GetInstance()
+			if err != nil {
+				t.Fatalf("SenderSettings.GetInstance: %v", err)
+			}
+			sc := scInst.(*proxyman.SenderConfig)
+			for _, ts := range sc.StreamSettings.TransportSettings {
+				if ts.ProtocolName == "splithttp" {
+					instTS, err := ts.Settings.GetInstance()
+					if err != nil {
+						t.Fatalf("TransportSettings.GetInstance: %v", err)
+					}
+					shCfg = instTS.(*splithttp.Config)
+				}
+			}
+		}
+		if shCfg == nil || shCfg.Xmux == nil {
+			t.Fatalf("expected splithttp.Config with non-nil Xmux, got %+v", shCfg)
+		}
+
+		var dnsCfg *appdns.Config
+		for _, appMsg := range cfg.App {
+			appInst, err := appMsg.GetInstance()
+			if err != nil {
+				t.Fatalf("App.GetInstance: %v", err)
+			}
+			if dc, ok := appInst.(*appdns.Config); ok {
+				dnsCfg = dc
+			}
+		}
+		if dnsCfg == nil {
+			t.Fatalf("expected appdns.Config in compiled core.Config")
+		}
+		return shCfg, dnsCfg
+	}
+
+	// 1. Remnawave-style extra without xmux block must still get 4-socket pool + rotation defaults and DNS serveStale
+	sh1, dns1 := extractSplitHTTP(t, `{"mode":"auto","xPaddingBytes":"100-1342"}`)
+	if sh1.Xmux.GetNormalizedMaxConnections().From != 4 || sh1.Xmux.GetNormalizedMaxConnections().To != 4 {
+		t.Fatalf("expected default MaxConnections 4..4, got %+v", sh1.Xmux.MaxConnections)
+	}
+	if sh1.Xmux.GetNormalizedHMaxRequestTimes().From != 600 || sh1.Xmux.GetNormalizedHMaxRequestTimes().To != 900 {
+		t.Fatalf("expected default HMaxRequestTimes 600..900, got %+v", sh1.Xmux.HMaxRequestTimes)
+	}
+	if sh1.Xmux.GetNormalizedHMaxReusableSecs().From != 1800 || sh1.Xmux.GetNormalizedHMaxReusableSecs().To != 3000 {
+		t.Fatalf("expected default HMaxReusableSecs 1800..3000, got %+v", sh1.Xmux.HMaxReusableSecs)
+	}
+	if !dns1.ServeStale || dns1.ServeExpiredTTL != 3600 {
+		t.Fatalf("expected DNS ServeStale=true ServeExpiredTTL=3600, got stale=%v ttl=%d", dns1.ServeStale, dns1.ServeExpiredTTL)
+	}
+	for _, ns := range dns1.NameServer {
+		if ns.TimeoutMs != 2500 {
+			t.Fatalf("nameserver %s expected TimeoutMs=2500, got %d", ns.Id, ns.TimeoutMs)
+		}
+	}
+
+	// 2. Partial xmux with maxConcurrency (and conflicting maxConnections) drops maxConnections and fills rotation
+	sh2, _ := extractSplitHTTP(t, `{"xmux":{"maxConcurrency":"16-32","maxConnections":2}}`)
+	if sh2.Xmux.GetNormalizedMaxConcurrency().From != 16 || sh2.Xmux.GetNormalizedMaxConcurrency().To != 32 {
+		t.Fatalf("expected MaxConcurrency 16..32, got %+v", sh2.Xmux.MaxConcurrency)
+	}
+	if sh2.Xmux.GetNormalizedMaxConnections().To != 0 {
+		t.Fatalf("expected MaxConnections cleared when MaxConcurrency is set, got %+v", sh2.Xmux.MaxConnections)
+	}
+	if sh2.Xmux.GetNormalizedHMaxRequestTimes().From != 600 || sh2.Xmux.GetNormalizedHMaxReusableSecs().From != 1800 {
+		t.Fatalf("expected unspecified rotation fields to get defaults, got %+v", sh2.Xmux)
+	}
+
+	// 3. Explicit 0 override in xmux disables that specific rotation limit
+	sh3, _ := extractSplitHTTP(t, `{"xmux":{"maxConnections":2,"hMaxRequestTimes":0}}`)
+	if sh3.Xmux.GetNormalizedMaxConnections().From != 2 || sh3.Xmux.GetNormalizedMaxConnections().To != 2 {
+		t.Fatalf("expected explicit MaxConnections 2..2, got %+v", sh3.Xmux.MaxConnections)
+	}
+	if sh3.Xmux.GetNormalizedHMaxRequestTimes().To != 0 {
+		t.Fatalf("expected explicit hMaxRequestTimes:0 to disable request limit, got %+v", sh3.Xmux.HMaxRequestTimes)
+	}
+	if sh3.Xmux.GetNormalizedHMaxReusableSecs().From != 1800 {
+		t.Fatalf("expected unspecified hMaxReusableSecs to retain default, got %+v", sh3.Xmux.HMaxReusableSecs)
+	}
 }

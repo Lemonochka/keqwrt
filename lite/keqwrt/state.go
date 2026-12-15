@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,11 +39,13 @@ type State struct {
 	Killswitch bool              `json:"killswitch"`
 	IPv6       bool              `json:"ipv6"`
 	Routes     []RouteEntry      `json:"routes"`
+	DpiReflex  *bool             `json:"dpiReflex,omitempty"`
 	Presets    []Preset          `json:"presets,omitempty"`
 	Rules      []UserRule        `json:"rules,omitempty"`
 	Subs       []Subscription    `json:"subs"`
 	RouterHWID string            `json:"routerHwid,omitempty"`
-	DevModes   map[string]string `json:"devModes"` // key: MAC (lower) or IP -> proxy | direct
+	DevModes   map[string]string `json:"devModes"` // key: MAC (lower) or IP -> proxy | direct | server:<id>
+	CustomDevs []CustomDevice    `json:"customDevs,omitempty"`
 
 	routerIPv6Off bool
 }
@@ -51,14 +54,73 @@ func (s *State) routeIPv6() bool {
 	return s.IPv6 && !s.routerIPv6Off
 }
 
+func (s *State) DpiReflexEnabled() bool {
+	if s == nil || s.DpiReflex == nil {
+		return true
+	}
+	return *s.DpiReflex
+}
+
+func (s *State) SetDpiReflex(on bool) {
+	if s == nil {
+		return
+	}
+	v := on
+	s.DpiReflex = &v
+}
+
 type RouteEntry struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`               // preset | rule
-	PresetID string `json:"presetId,omitempty"` // ads | ru | refilter
-	Name     string `json:"name,omitempty"`
-	Target   string `json:"target,omitempty"`
-	Out      string `json:"out"` // proxy | direct | block
-	On       bool   `json:"on"`
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"`               // preset | rule
+	PresetID   string   `json:"presetId,omitempty"` // ads | ru | refilter | ir | whitelist
+	Name       string   `json:"name,omitempty"`
+	Devices    []string `json:"devices,omitempty"`
+	AllTraffic bool     `json:"allTraffic,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Network    string   `json:"network,omitempty"` // "" | any | tcp | udp
+	Ports      string   `json:"ports,omitempty"`
+	Out        string   `json:"out"` // proxy | server | direct | block
+	ServerID   string   `json:"serverId,omitempty"`
+	On         bool     `json:"on"`
+}
+
+func (rt RouteEntry) IsScoped() bool {
+	return len(rt.Devices) > 0 || strings.TrimSpace(rt.Ports) != "" || (rt.Network != "" && rt.Network != "any")
+}
+
+func (rt RouteEntry) EffectiveTokens() []string {
+	if rt.AllTraffic {
+		return nil
+	}
+	if rt.Kind == "preset" {
+		return PresetTokens(rt.PresetID)
+	}
+	return splitRouteTargets(rt.Target)
+}
+
+func (rt RouteEntry) DisplayTitle() string {
+	if name := strings.TrimSpace(rt.Name); name != "" {
+		return name
+	}
+	if rt.Kind == "preset" {
+		return PresetDefaultTitle(rt.PresetID)
+	}
+	if t := strings.TrimSpace(rt.Target); t != "" {
+		return t
+	}
+	if rt.AllTraffic {
+		return "Весь трафик"
+	}
+	return rt.ID
+}
+
+type CustomDevice struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	IP     string `json:"ip,omitempty"`
+	MAC    string `json:"mac,omitempty"`
+	Icon   string `json:"icon,omitempty"`
+	Manual bool   `json:"manual,omitempty"`
 }
 
 type Preset struct {
@@ -74,16 +136,41 @@ type UserRule struct {
 }
 
 type Subscription struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	URL       string           `json:"url,omitempty"`
-	HWID      subscriptionHWID `json:"hwid,omitzero"`
-	UsedBytes int64            `json:"usedBytes,omitempty"`
-	Total     int64            `json:"totalBytes,omitempty"`
-	Expire    int64            `json:"expire,omitempty"`
-	IntervalH int              `json:"intervalH,omitempty"`
-	UpdatedAt int64            `json:"updatedAt,omitempty"`
-	Servers   []ServerNode     `json:"servers"`
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	CustomName bool             `json:"customName,omitempty"`
+	AutoUpdate string           `json:"autoUpdate,omitempty"` // "" / provider | 6h | 24h | off
+	URL        string           `json:"url,omitempty"`
+	HWID       subscriptionHWID `json:"hwid,omitzero"`
+	UsedBytes  int64            `json:"usedBytes,omitempty"`
+	Total      int64            `json:"totalBytes,omitempty"`
+	Expire     int64            `json:"expire,omitempty"`
+	IntervalH  int              `json:"intervalH,omitempty"`
+	UpdatedAt  int64            `json:"updatedAt,omitempty"`
+	Servers    []ServerNode     `json:"servers"`
+}
+
+func (sub Subscription) EffectiveUpdateInterval() time.Duration {
+	if strings.TrimSpace(sub.URL) == "" {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(sub.AutoUpdate)) {
+	case "off":
+		return 0
+	case "6h":
+		return 6 * time.Hour
+	case "24h":
+		return 24 * time.Hour
+	default:
+		h := sub.IntervalH
+		if h <= 0 {
+			h = 12
+		}
+		if h > 168 {
+			h = 168
+		}
+		return time.Duration(h) * time.Hour
+	}
 }
 
 type ServerNode struct {
@@ -144,19 +231,23 @@ type ServerNode struct {
 	WGPSK       string   `json:"wgPsk,omitempty"`
 	WGAddresses []string `json:"wgAddr,omitempty"`
 	WGDNS       []string `json:"wgDns,omitempty"`
-	WGMTU       int32    `json:"wgMtu,omitempty"`
-	WGKeepAlive uint32   `json:"wgKeepAlive,omitempty"`
-	WGAmnezia   string   `json:"wgAmnezia,omitempty"`
+	WGMTU          int32    `json:"wgMtu,omitempty"`
+	WGKeepAlive    uint32   `json:"wgKeepAlive,omitempty"`
+	WGAmnezia      string   `json:"wgAmnezia,omitempty"`
+	NamesFallback  bool     `json:"-"`
 }
 
 type LANDevice struct {
-	ID     string `json:"id"` // MAC if known, else IP
-	MAC    string `json:"mac,omitempty"`
-	Name   string `json:"name"`
-	IP     string `json:"ip"`
-	Icon   string `json:"icon"`
-	Online bool   `json:"online"`
-	Mode   string `json:"mode"` // rules | proxy | direct
+	ID       string `json:"id"` // MAC if known, else IP
+	MAC      string `json:"mac,omitempty"`
+	Name     string `json:"name"`
+	IP       string `json:"ip"`
+	Icon     string `json:"icon"`
+	Online   bool   `json:"online"`
+	Static   bool   `json:"static,omitempty"`
+	Custom   bool   `json:"custom,omitempty"`
+	Mode     string `json:"mode"`               // rules | proxy | direct | server
+	ServerID string `json:"serverId,omitempty"` // when Mode == "server"
 }
 
 func defaultRoutes() []RouteEntry {
@@ -250,9 +341,10 @@ func ModifyState(path string, fn func(*State) error) (*State, error) {
 }
 
 type NodePingSnap struct {
-	Ping      *int `json:"ping"`
-	Dead      bool `json:"dead,omitempty"`
-	FailCount int  `json:"failCount,omitempty"`
+	Ping               *int  `json:"ping"`
+	Dead               bool  `json:"dead,omitempty"`
+	FailCount          int   `json:"failCount,omitempty"`
+	NamesFallbackUntil int64 `json:"namesFallbackUntil,omitempty"`
 }
 
 type PingsCache struct {
@@ -327,11 +419,47 @@ func UpdatePingsCache(sockPath string, pinging *bool, outcomes map[string]PingOu
 	return pc
 }
 
+func SetServerNamesFallback(sockPath, serverID string, untilUnix int64) bool {
+	if strings.TrimSpace(serverID) == "" {
+		return false
+	}
+	p := pingsCachePath(sockPath)
+	unlock := lockStateFile(p + ".lock")
+	defer unlock()
+
+	pc := LoadPingsCache(sockPath)
+	cur := pc.Nodes[serverID]
+	if cur.NamesFallbackUntil == untilUnix {
+		return false
+	}
+	cur.NamesFallbackUntil = untilUnix
+	pc.Nodes[serverID] = cur
+	pc.Rev++
+	_ = os.MkdirAll(filepath.Dir(p), 0755)
+	if b, err := json.Marshal(pc); err == nil {
+		tmp := p + ".tmp"
+		if os.WriteFile(tmp, b, 0600) == nil {
+			_ = os.Rename(tmp, p)
+		}
+	}
+	return true
+}
+
+func IsServerNamesFallbackActive(sockPath, serverID string, now time.Time) bool {
+	if strings.TrimSpace(serverID) == "" {
+		return false
+	}
+	pc := LoadPingsCache(sockPath)
+	snap, ok := pc.Nodes[serverID]
+	return ok && snap.NamesFallbackUntil > now.Unix()
+}
+
 func ApplyPingsCache(st *State, sockPath string) (rev int64, pinging bool) {
 	if st == nil {
 		return 0, false
 	}
 	pc := LoadPingsCache(sockPath)
+	nowUnix := time.Now().Unix()
 	if len(pc.Nodes) > 0 {
 		for si := range st.Subs {
 			for ni := range st.Subs[si].Servers {
@@ -345,6 +473,7 @@ func ApplyPingsCache(st *State, sockPath string) (rev int64, pinging bool) {
 					}
 					n.Dead = snap.Dead
 					n.FailCount = snap.FailCount
+					n.NamesFallback = snap.NamesFallbackUntil > nowUnix
 				}
 			}
 		}
@@ -376,6 +505,16 @@ func (s *State) normalize() {
 	if s.DevModes == nil {
 		s.DevModes = map[string]string{}
 	}
+	// Older saves can use dashed or dotted MACs. DHCP and ARP use colons.
+	for key, mode := range s.DevModes {
+		if normalized := deviceKey(key); normalized != key {
+			if _, exists := s.DevModes[normalized]; !exists {
+				s.DevModes[normalized] = mode
+			}
+			delete(s.DevModes, key)
+		}
+	}
+	s.normalizeCustomDevices()
 	s.normalizeRoutes()
 	hasManual := false
 	seenNodeIDs := map[string]bool{}
@@ -556,12 +695,68 @@ func (s *State) AllServers() []*ServerNode {
 }
 
 func (s *State) ActiveServer() *ServerNode {
+	return s.FindServer(s.ServerID)
+}
+
+func (s *State) FindServer(id string) *ServerNode {
+	if s == nil || id == "" {
+		return nil
+	}
 	for _, n := range s.AllServers() {
-		if n.ID == s.ServerID {
+		if n.ID == id {
 			return n
 		}
 	}
 	return nil
+}
+
+func (s *State) RouteVerdictLabel(rt RouteEntry) string {
+	if rt.Out == "server" {
+		if srv := s.FindServer(rt.ServerID); srv != nil {
+			return "server:" + srv.Name
+		}
+		return "proxy"
+	}
+	return rt.Out
+}
+
+func (s *State) HasActiveAdsBlock() bool {
+	if s == nil {
+		return false
+	}
+	for _, rt := range s.Routes {
+		if !rt.On || rt.Out != "block" || rt.IsScoped() {
+			continue
+		}
+		if rt.Kind == "preset" && rt.PresetID == "ads" {
+			return true
+		}
+		for _, tok := range rt.EffectiveTokens() {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "cat:ads", "category:ads", "geosite:ads", "geosite:category-ads-all", "geosite:category-ads":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *State) HasActiveTorrentRoute() bool {
+	if s == nil {
+		return false
+	}
+	for _, rt := range s.Routes {
+		if !rt.On {
+			continue
+		}
+		for _, tok := range rt.EffectiveTokens() {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "cat:torrent", "category:torrent", "protocol:bittorrent":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *State) BestOrFirstServer() *ServerNode {
@@ -701,38 +896,64 @@ func (s *State) normalizeRoutes() {
 	seenPresets := map[string]bool{}
 	var blocks, others []RouteEntry
 	for _, rt := range s.Routes {
+		rt.Network = normalizeRouteNetwork(rt.Network)
+		rt.Ports = normalizePortSpec(rt.Ports)
+		rt.Devices = normalizeDeviceKeys(rt.Devices)
+		rt.ServerID = strings.TrimSpace(rt.ServerID)
+
 		if rt.Kind == "preset" {
-			if seenPresets[rt.PresetID] {
+			pid := strings.ToLower(strings.TrimSpace(rt.PresetID))
+			if seenPresets[pid] {
 				continue
 			}
-			switch rt.PresetID {
+			var defOut string
+			switch pid {
 			case "ads":
 				rt.ID = "p_ads"
-				rt.Name = "Реклама и трекеры"
-				rt.Out = "block"
+				defOut = "block"
 			case "ru":
 				rt.ID = "p_ru"
-				rt.Name = "Российские сайты"
-				rt.Out = "direct"
+				defOut = "direct"
 			case "refilter":
 				rt.ID = "p_refilter"
-				rt.Name = "Заблокировано в РФ (Re-filter)"
-				rt.Out = "proxy"
+				defOut = "proxy"
+			case "ir":
+				rt.ID = "p_ir"
+				defOut = "direct"
+			case "whitelist":
+				rt.ID = "p_whitelist"
+				defOut = "direct"
 			default:
 				continue
 			}
-			seenPresets[rt.PresetID] = true
+			rt.PresetID = pid
+			if strings.TrimSpace(rt.Name) == "" {
+				rt.Name = PresetDefaultTitle(pid)
+			}
+			rt.Out = normalizeRouteOut(rt.Out, rt.ServerID, defOut)
+			if rt.Out != "server" {
+				rt.ServerID = ""
+			}
+			seenPresets[pid] = true
 		} else {
 			rt.Kind = "rule"
+			rt.Name = strings.TrimSpace(rt.Name)
 			rt.Target = strings.TrimSpace(rt.Target)
-			if rt.Target == "" {
-				continue
+			if rt.AllTraffic {
+				rt.Target = ""
+			} else if rt.Target == "" {
+				if len(rt.Devices) > 0 || rt.Ports != "" || rt.Network != "" {
+					rt.AllTraffic = true
+				} else {
+					continue
+				}
 			}
 			if rt.ID == "" {
 				rt.ID = randID("r_")
 			}
-			if rt.Out != "proxy" && rt.Out != "direct" && rt.Out != "block" {
-				rt.Out = "proxy"
+			rt.Out = normalizeRouteOut(rt.Out, rt.ServerID, "proxy")
+			if rt.Out != "server" {
+				rt.ServerID = ""
 			}
 		}
 		if rt.Out == "block" {
@@ -754,13 +975,180 @@ func (s *State) normalizeRoutes() {
 	s.Routes = append(blocks, others...)
 }
 
+func normalizeRouteOut(out, serverID, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(out)) {
+	case "proxy":
+		return "proxy"
+	case "direct":
+		return "direct"
+	case "block":
+		return "block"
+	case "server":
+		if strings.TrimSpace(serverID) != "" {
+			return "server"
+		}
+		return "proxy"
+	default:
+		return fallback
+	}
+}
+
+func normalizeRouteNetwork(netStr string) string {
+	switch strings.ToLower(strings.TrimSpace(netStr)) {
+	case "tcp":
+		return "tcp"
+	case "udp":
+		return "udp"
+	default:
+		return ""
+	}
+}
+
+func normalizePortSpec(spec string) string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return ""
+	}
+	var parts []string
+	for _, part := range strings.FieldsFunc(spec, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' '
+	}) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			p1, e1 := strconv.Atoi(strings.TrimSpace(a))
+			p2, e2 := strconv.Atoi(strings.TrimSpace(b))
+			if e1 == nil && e2 == nil && p1 > 0 && p2 >= p1 && p2 <= 65535 {
+				if p1 == p2 {
+					parts = append(parts, strconv.Itoa(p1))
+				} else {
+					parts = append(parts, strconv.Itoa(p1)+"-"+strconv.Itoa(p2))
+				}
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(part); err == nil && p > 0 && p <= 65535 {
+			parts = append(parts, strconv.Itoa(p))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func deviceKey(raw string) string {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if hw, err := net.ParseMAC(key); err == nil && len(hw) == 6 {
+		return hw.String()
+	}
+	return key
+}
+
+func normalizeDeviceKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(keys))
+	var out []string
+	for _, k := range keys {
+		k = deviceKey(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		if isValidMAC(k) {
+			seen[k] = true
+			out = append(out, k)
+		} else if addr, err := netip.ParseAddr(k); err == nil && addr.Is4() && !addr.IsLoopback() {
+			ip := addr.String()
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeDeviceIcon(icon string) string {
+	switch strings.ToLower(strings.TrimSpace(icon)) {
+	case "phone", "laptop", "tv", "game", "nas":
+		return strings.ToLower(strings.TrimSpace(icon))
+	default:
+		return ""
+	}
+}
+
+func (s *State) normalizeCustomDevices() {
+	if len(s.CustomDevs) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(s.CustomDevs))
+	var kept []CustomDevice
+	for _, cd := range s.CustomDevs {
+		mac := deviceKey(cd.MAC)
+		if !isValidMAC(mac) {
+			mac = ""
+		}
+		ip := strings.TrimSpace(cd.IP)
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() && !addr.IsLoopback() {
+			ip = addr.String()
+		} else {
+			ip = ""
+		}
+		id := deviceKey(cd.ID)
+		if mac != "" {
+			id = mac
+		} else if ip != "" {
+			id = ip
+		} else if isValidMAC(id) {
+			mac = id
+		} else if addr, err := netip.ParseAddr(id); err == nil && addr.Is4() && !addr.IsLoopback() {
+			ip = addr.String()
+			id = ip
+		} else {
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		kept = append(kept, CustomDevice{
+			ID:     id,
+			Name:   strings.TrimSpace(cd.Name),
+			IP:     ip,
+			MAC:    mac,
+			Icon:   normalizeDeviceIcon(cd.Icon),
+			Manual: cd.Manual,
+		})
+	}
+	s.CustomDevs = kept
+}
+
 func randID(prefix string) string {
 	var b [5]byte
 	_, _ = rand.Read(b[:])
 	return prefix + hex.EncodeToString(b[:])
 }
 
-// DiscoverLANDevices merges OpenWrt DHCP leases and ARP neighbors.
+func parseDevModeValue(raw string) (mode, serverID string) {
+	raw = strings.TrimSpace(raw)
+	switch {
+	case raw == "proxy":
+		return "proxy", ""
+	case raw == "direct":
+		return "direct", ""
+	case strings.HasPrefix(raw, "server:"):
+		sid := strings.TrimSpace(strings.TrimPrefix(raw, "server:"))
+		if sid != "" {
+			return "server", sid
+		}
+		return "rules", ""
+	default:
+		return "rules", ""
+	}
+}
+
+// DiscoverLANDevices merges OpenWrt DHCP leases, ARP neighbors, and user-saved custom devices.
 func DiscoverLANDevices(st *State) []LANDevice {
 	arpOnline := map[string]string{} // ip -> mac
 	if f, err := os.Open("/proc/net/arp"); err == nil {
@@ -779,44 +1167,96 @@ func DiscoverLANDevices(st *State) []LANDevice {
 		f.Close()
 	}
 
+	customByMAC := map[string]CustomDevice{}
+	customByIP := map[string]CustomDevice{}
+	if st != nil {
+		for _, cd := range st.CustomDevs {
+			if cd.MAC != "" {
+				customByMAC[strings.ToLower(cd.MAC)] = cd
+			}
+			if cd.IP != "" {
+				customByIP[cd.IP] = cd
+			}
+		}
+	}
+
 	seen := map[string]bool{}
+	seenIP := map[string]bool{}
 	var out []LANDevice
 
-	addDev := func(mac, ip, host string, leaseActive bool) {
-		addr, err := netip.ParseAddr(ip)
-		if err != nil || !addr.Is4() || addr.IsLoopback() {
+	addDev := func(mac, ip, host string, leaseActive, staticEntry bool) {
+		mac = deviceKey(mac)
+		if !isValidMAC(mac) {
+			mac = ""
+		}
+		if ip != "" {
+			addr, err := netip.ParseAddr(ip)
+			if err != nil || !addr.Is4() || addr.IsLoopback() {
+				return
+			}
+			ip = addr.String()
+		} else if mac == "" {
 			return
 		}
-		mac = strings.ToLower(strings.TrimSpace(mac))
+		var cd CustomDevice
+		var hasCustom bool
+		if mac != "" {
+			cd, hasCustom = customByMAC[mac]
+		}
+		if !hasCustom {
+			cd, hasCustom = customByIP[ip]
+			if hasCustom && mac == "" && cd.MAC != "" {
+				mac = strings.ToLower(cd.MAC)
+			}
+		}
+
 		id := mac
-		if id == "" || id == "*" {
+		if id == "" {
 			id = ip
 		}
-		if seen[id] {
+		if seen[id] || (mac == "" && seenIP[ip]) {
 			return
 		}
 		seen[id] = true
+		if ip != "" {
+			seenIP[ip] = true
+		}
 
 		name := strings.TrimSpace(host)
+		if hasCustom && cd.Name != "" {
+			name = cd.Name
+		}
 		if name == "" || name == "*" {
-			name = ip
+			name = firstNonEmpty(ip, mac)
 		}
-		mode := st.DevModes[id]
-		if mode == "" {
-			mode = st.DevModes[ip]
+		icon := ""
+		if hasCustom && cd.Icon != "" {
+			icon = cd.Icon
 		}
-		if mode != "proxy" && mode != "direct" {
-			mode = "rules"
+		if icon == "" {
+			icon = guessDeviceIcon(name)
 		}
+
+		var rawMode string
+		if st != nil {
+			rawMode = st.DevModes[id]
+			if rawMode == "" && ip != "" {
+				rawMode = st.DevModes[ip]
+			}
+		}
+		mode, srvID := parseDevModeValue(rawMode)
 		_, inArp := arpOnline[ip]
 		out = append(out, LANDevice{
-			ID:     id,
-			MAC:    mac,
-			Name:   name,
-			IP:     ip,
-			Icon:   guessDeviceIcon(name),
-			Online: inArp || leaseActive,
-			Mode:   mode,
+			ID:       id,
+			MAC:      mac,
+			Name:     name,
+			IP:       ip,
+			Icon:     icon,
+			Online:   inArp || leaseActive,
+			Static:   staticEntry || (hasCustom && cd.Manual),
+			Custom:   hasCustom,
+			Mode:     mode,
+			ServerID: srvID,
 		})
 	}
 
@@ -843,20 +1283,67 @@ func DiscoverLANDevices(st *State) []LANDevice {
 				}
 				active = exp > now
 			}
-			addDev(fields[1], fields[2], fields[3], active)
+			addDev(fields[1], fields[2], fields[3], active, false)
 		}
 		f.Close()
 		break
 	}
 
 	for ip, mac := range arpOnline {
-		addDev(mac, ip, "", true)
+		addDev(mac, ip, "", true, false)
 	}
-	// Ensure saved exceptions with static IPs remain visible even when asleep.
-	for key, mode := range st.DevModes {
-		if (mode == "proxy" || mode == "direct") && !seen[key] {
-			if addr, err := netip.ParseAddr(key); err == nil && addr.Is4() {
-				addDev("", key, key, false)
+	if st != nil {
+		for _, cd := range st.CustomDevs {
+			addDev(cd.MAC, cd.IP, cd.Name, false, cd.Manual)
+		}
+		// Keep exceptions visible even when the device has no current lease.
+		for key, rawMode := range st.DevModes {
+			mode, _ := parseDevModeValue(rawMode)
+			if mode != "rules" && !seen[key] && !seenIP[key] {
+				if addr, err := netip.ParseAddr(key); err == nil && addr.Is4() {
+					addDev("", addr.String(), addr.String(), false, true)
+				} else if isValidMAC(key) {
+					addDev(key, "", "", false, true)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ResolveDeviceTargetIPs resolves a list of device IDs (MACs or IPv4s) to active/static LAN IPv4 strings.
+func ResolveDeviceTargetIPs(st *State, keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	devs := DiscoverLANDevices(st)
+	ipByID := make(map[string]string, len(devs)*2)
+	for _, d := range devs {
+		if d.IP == "" {
+			continue
+		}
+		ipByID[strings.ToLower(d.ID)] = d.IP
+		if d.MAC != "" {
+			ipByID[strings.ToLower(d.MAC)] = d.IP
+		}
+		ipByID[d.IP] = d.IP
+	}
+	seen := make(map[string]bool, len(keys))
+	var out []string
+	for _, k := range keys {
+		k = deviceKey(k)
+		if ip := ipByID[k]; ip != "" {
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(k); err == nil && addr.Is4() && !addr.IsLoopback() {
+			ip := addr.String()
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
 			}
 		}
 	}
@@ -900,7 +1387,7 @@ func ResolveDeviceFirewallTargets(st *State) (proxyIPs, directIPs, proxyMACs, di
 	}
 	// Also include sleeping devices saved by MAC in st.DevModes even when currently out of ARP/leases.
 	for k, mode := range st.DevModes {
-		mac := strings.ToLower(strings.TrimSpace(k))
+		mac := deviceKey(k)
 		if !isValidMAC(mac) {
 			continue
 		}
@@ -923,6 +1410,8 @@ func ResolveDeviceIPs(st *State) (proxyIPs, directIPs []string) {
 func guessDeviceIcon(name string) string {
 	s := strings.ToLower(name)
 	switch {
+	case strings.Contains(s, "nas") || strings.Contains(s, "synology") || strings.Contains(s, "qnap") || strings.Contains(s, "truenas") || strings.Contains(s, "homeassistant"):
+		return "nas"
 	case strings.Contains(s, "tv") || strings.Contains(s, "lg") || strings.Contains(s, "bravia") || strings.Contains(s, "chromecast") || strings.Contains(s, "appletv"):
 		return "tv"
 	case strings.Contains(s, "ps5") || strings.Contains(s, "ps4") || strings.Contains(s, "xbox") || strings.Contains(s, "switch") || strings.Contains(s, "steamdeck"):

@@ -1,15 +1,20 @@
 package keqwrt
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
@@ -46,7 +51,7 @@ func RunCLI(args []string) int {
 	}
 
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: xray ctl <compile|firewall-vars|rpc|bg-ping|update-lists> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: xray ctl <compile|firewall-vars|rpc|bg-ping|auto-refresh|update-lists|fetch> [flags]")
 		return 1
 	}
 	sub := args[0]
@@ -71,6 +76,7 @@ func RunCLI(args []string) int {
 		prevSrv := st.ServerID
 		if err := CompileConfigFile(st, *outFile, CompileOptions{
 			ListsDir:    *listsDir,
+			SockPath:    *sockFile,
 			UseRedirect: *useRedirect,
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "compile:", err)
@@ -140,16 +146,36 @@ func RunCLI(args []string) int {
 			offFlag := false
 			UpdatePingsCache(*sockFile, &offFlag, nil)
 		}()
-		RunBatchedPingJob(*stateFile, *sockFile, *subID, nil)
-		st, _, _, err := LoadStateWithRuntime(*stateFile, *sockFile)
-		if err == nil && st.AutoSubID != "" {
-			if best := st.BestInSub(st.AutoSubID, st.ServerID, true); best != nil && best.ID != st.ServerID {
-				_, _ = ModifyState(*stateFile, func(s *State) error {
-					s.ServerID = best.ID
-					s.AutoHomeID = ""
-					return nil
-				})
-			}
+		outcomes := RunBatchedPingJob(*stateFile, *sockFile, *subID, nil)
+		if st := selectAfterPing(*stateFile, *sockFile, outcomes, false); st != nil && st.VpnOn {
+			RequestDaemonSwitch(*sockFile)
+		}
+		return 0
+
+	case "auto-refresh":
+		fs := flag.NewFlagSet("auto-refresh", flag.ContinueOnError)
+		stateFile := fs.String("state", DefaultStatePath, "state.json")
+		sockFile := fs.String("sock", DefaultControlSck, "control socket")
+		_ = fs.Parse(rest)
+		if RequestDaemonAutoRefresh(*sockFile) {
+			return 0
+		}
+		RefreshOverdueSubscriptions(*stateFile, *sockFile, time.Now())
+		return 0
+
+	case "fetch":
+		fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
+		sockFile := fs.String("sock", DefaultControlSck, "control socket")
+		rawURL := fs.String("url", "", "http/https URL to fetch")
+		outFile := fs.String("out", "", "destination file path")
+		maxBytes := fs.Int64("max", maxStreamFetchBytes, "maximum response size in bytes")
+		timeoutSec := fs.Int("timeout", 60, "timeout in seconds")
+		if err := fs.Parse(rest); err != nil {
+			return 1
+		}
+		if err := StreamFetchViaDaemonTunnel(*sockFile, *rawURL, *outFile, *maxBytes, time.Duration(*timeoutSec)*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
 		}
 		return 0
 
@@ -159,7 +185,7 @@ func RunCLI(args []string) int {
 			return 1
 		}
 		method := rest[0]
-		rawIn, _ := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		rawIn, _ := io.ReadAll(io.LimitReader(os.Stdin, 8<<20))
 		res, err := HandleRPC(method, rawIn, DefaultStatePath, DefaultListsDir, DefaultControlSck)
 		if err != nil {
 			writeRPCError(err.Error())
@@ -263,6 +289,30 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			return def
 		}
 	}
+	strSlice := func(k string) []string {
+		v, ok := in[k]
+		if !ok || v == nil {
+			return nil
+		}
+		switch x := v.(type) {
+		case []interface{}:
+			out := make([]string, 0, len(x))
+			for _, item := range x {
+				if item != nil {
+					if s := strings.TrimSpace(fmt.Sprintf("%v", item)); s != "" {
+						out = append(out, s)
+					}
+				}
+			}
+			return out
+		case []string:
+			return x
+		case string:
+			return splitRouteTargets(x)
+		default:
+			return nil
+		}
+	}
 
 	buildFull := func() (FullViewResponse, error) {
 		cur, rev, pinging, err := LoadStateWithRuntime(statePath, sockPath)
@@ -307,6 +357,23 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			return
 		}
 		applyServiceState(true, flushConns)
+	}
+
+	syncSubsOrApply := func(vpnOn bool, srvChanged bool) {
+		InvalidatePollCache(sockPath)
+		if !vpnOn {
+			return
+		}
+		if srvChanged {
+			if RequestDaemonSwitch(sockPath) {
+				_ = RequestDaemonReload(sockPath, false)
+				reloadFirewallOnly(true)
+				return
+			}
+			applyServiceState(true, true)
+			return
+		}
+		reloadRoutesOrApply(true, false, false, false)
 	}
 
 	switch method {
@@ -488,6 +555,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			ApplyPingsCache(st, sockPath)
 			prevSrv := st.ServerID
 			if subURL != "" {
+				keepSubscriptionIDs(st, nil, &fetchedSub)
 				idx := len(st.Subs)
 				for i := range st.Subs {
 					if st.Subs[i].ID == "manual" {
@@ -499,15 +567,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			} else {
 				for i := range st.Subs {
 					if st.Subs[i].ID == "manual" {
-						existing := map[string]bool{}
-						for _, e := range st.Subs[i].Servers {
-							existing[e.ID] = true
-						}
-						for _, ns := range servers {
-							if !existing[ns.ID] {
-								st.Subs[i].Servers = append(st.Subs[i].Servers, ns)
-							}
-						}
+						st.Subs[i].Servers = dedupeServers(append(st.Subs[i].Servers, servers...), preferredServerIDSet(st))
 						break
 					}
 				}
@@ -520,13 +580,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		if err != nil {
 			return nil, err
 		}
-		if vpnOn {
-			if srvChanged {
-				switchOrApply(true, true)
-			} else {
-				reloadRoutesOrApply(true, false, false, false)
-			}
-		}
+		syncSubsOrApply(vpnOn, srvChanged)
 		TriggerBackgroundPing(statePath, sockPath, targetSubID)
 		return buildFull()
 
@@ -574,7 +628,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		var vpnOn, srvChanged bool
 		_, err = ModifyState(statePath, func(st *State) error {
 			ApplyPingsCache(st, sockPath)
-			prevSrv := st.ServerID
+			prevSrv := activeConnectionKey(st)
 			for _, u := range updates {
 				current := st.FindSub(u.previous.ID)
 				if current == nil || current.URL != u.previous.URL || current.HWID != u.previous.HWID {
@@ -583,24 +637,113 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 					}
 					continue
 				}
-				*current = u.next
+				*current = mergeRefreshedSubscription(*current, u.next, st)
 			}
 			st.normalize()
 			vpnOn = st.VpnOn
-			srvChanged = st.ServerID != prevSrv
+			srvChanged = activeConnectionKey(st) != prevSrv
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		if vpnOn {
-			if srvChanged {
-				switchOrApply(true, true)
-			} else {
-				reloadRoutesOrApply(true, false, false, false)
+		syncSubsOrApply(vpnOn, srvChanged)
+		TriggerBackgroundPing(statePath, sockPath, subID)
+		return buildFull()
+
+	case "save_sub":
+		subID := str("id")
+		if subID == "" {
+			return nil, errors.New("Subscription not found.")
+		}
+		stSnap, err := LoadState(statePath)
+		if err != nil {
+			return nil, err
+		}
+		prevSub := stSnap.FindSub(subID)
+		if prevSub == nil {
+			return nil, errors.New("Subscription not found.")
+		}
+		identity := prevSub.HWID
+		_, hasHWID := in["hwidMode"]
+		_, hasVal := in["hwidValue"]
+		_, hasModel := in["deviceModel"]
+		if hasHWID || hasVal || hasModel {
+			identity, err = parseSubscriptionHWID(str("hwidMode"), str("hwidValue"), str("deviceModel"))
+			if err != nil {
+				return nil, err
 			}
 		}
-		TriggerBackgroundPing(statePath, sockPath, subID)
+		autoUpd := prevSub.AutoUpdate
+		if _, hasAU := in["autoUpdate"]; hasAU {
+			switch strings.ToLower(str("autoUpdate")) {
+			case "6h":
+				autoUpd = "6h"
+			case "24h":
+				autoUpd = "24h"
+			case "off":
+				autoUpd = "off"
+			default:
+				autoUpd = ""
+			}
+		}
+
+		needFetch := prevSub.URL != "" && identity != prevSub.HWID
+		var fetched Subscription
+		if needFetch {
+			fetched, err = fetchSubscription(prevSub.URL, prevSub.ID, statePath, sockPath, identity)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		var vpnOn, srvChanged bool
+		_, err = ModifyState(statePath, func(st *State) error {
+			ApplyPingsCache(st, sockPath)
+			prevSrv := activeConnectionKey(st)
+			cur := st.FindSub(subID)
+			if cur == nil {
+				return errors.New("Subscription not found.")
+			}
+			if needFetch {
+				if cur.URL != prevSub.URL || cur.HWID != prevSub.HWID {
+					return errors.New("Subscription changed. Open the settings again.")
+				}
+				*cur = mergeRefreshedSubscription(*cur, fetched, st)
+			}
+			cur.AutoUpdate = autoUpd
+			if _, hasName := in["name"]; hasName {
+				newName := str("name")
+				if newName == "" {
+					if cur.ID == "manual" {
+						cur.Name = "Вручную"
+						cur.CustomName = false
+					} else {
+						cur.CustomName = false
+						if !needFetch {
+							if u, uerr := url.Parse(cur.URL); uerr == nil && u.Hostname() != "" {
+								cur.Name = u.Hostname()
+							}
+						}
+					}
+				} else if newName != cur.Name {
+					cur.Name = newName
+					cur.CustomName = true
+				}
+			}
+			st.normalize()
+			vpnOn = st.VpnOn
+			srvChanged = activeConnectionKey(st) != prevSrv
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		InvalidatePollCache(sockPath)
+		if needFetch {
+			syncSubsOrApply(vpnOn, srvChanged)
+			TriggerBackgroundPing(statePath, sockPath, subID)
+		}
 		return buildFull()
 
 	case "del_sub":
@@ -638,10 +781,8 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		InvalidatePollCache(sockPath)
 		if !vpnOn {
 			applyServiceState(false, false)
-		} else if srvChanged {
-			switchOrApply(true, true)
 		} else {
-			reloadRoutesOrApply(true, false, false, false)
+			syncSubsOrApply(true, srvChanged)
 		}
 		return buildFull()
 
@@ -674,10 +815,8 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		InvalidatePollCache(sockPath)
 		if !vpnOn {
 			applyServiceState(false, false)
-		} else if srvChanged {
-			switchOrApply(true, true)
 		} else {
-			reloadRoutesOrApply(true, false, false, false)
+			syncSubsOrApply(true, srvChanged)
 		}
 		return buildFull()
 
@@ -687,40 +826,27 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			TriggerBackgroundPing(statePath, sockPath, subID)
 			return buildFull()
 		}
-		RunBatchedPingJob(statePath, sockPath, subID, nil)
-		stSnap, _, _, err := LoadStateWithRuntime(statePath, sockPath)
-		if err == nil && stSnap.AutoSubID != "" {
-			if best := stSnap.BestInSub(stSnap.AutoSubID, stSnap.ServerID, true); best != nil && best.ID != stSnap.ServerID {
-				var vpnOn bool
-				_, _ = ModifyState(statePath, func(st *State) error {
-					st.ServerID = best.ID
-					st.AutoHomeID = ""
-					vpnOn = st.VpnOn
-					return nil
-				})
-				if vpnOn {
-					switchOrApply(true, true)
-				}
-			}
+		outcomes := RunBatchedPingJob(statePath, sockPath, subID, nil)
+		if st := selectAfterPing(statePath, sockPath, outcomes, false); st != nil && st.VpnOn {
+			switchOrApply(true, true)
 		}
 		return buildFull()
 
 	case "set_routing":
 		fo := str("finalOut")
 		pid := firstNonEmpty(str("routeId"), str("presetId"))
-		stCheck, err := LoadState(statePath)
-		if err != nil {
-			return nil, err
-		}
 		if pid == "ads" || pid == "p_ads" {
-			if boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
+			if stCheck, serr := LoadState(statePath); serr == nil && boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
 				ensureAdsListFetched(listsDir)
 			}
 		}
 		var vpnOn bool
-		_, err = ModifyState(statePath, func(st *State) error {
+		_, err := ModifyState(statePath, func(st *State) error {
 			if fo == "proxy" || fo == "direct" || fo == "block" {
 				st.FinalOut = fo
+			}
+			if _, hasReflex := in["dpiReflex"]; hasReflex {
+				st.SetDpiReflex(boolVal("dpiReflex", true))
 			}
 			if pid != "" {
 				for i := range st.Routes {
@@ -740,17 +866,13 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 
 	case "toggle_route":
 		id := str("id")
-		stCheck, err := LoadState(statePath)
-		if err != nil {
-			return nil, err
-		}
 		if id == "ads" || id == "p_ads" {
-			if boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
+			if stCheck, serr := LoadState(statePath); serr == nil && boolVal("on", !stCheck.PresetOn("ads")) && !stCheck.PresetOn("ads") {
 				ensureAdsListFetched(listsDir)
 			}
 		}
 		var vpnOn bool
-		_, err = ModifyState(statePath, func(st *State) error {
+		_, err := ModifyState(statePath, func(st *State) error {
 			for i := range st.Routes {
 				if st.Routes[i].ID == id || (st.Routes[i].Kind == "preset" && st.Routes[i].PresetID == id) {
 					st.Routes[i].On = boolVal("on", !st.Routes[i].On)
@@ -794,30 +916,161 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		}
 		_ = EnsureListsDir(listsDir)
 		for _, p := range parts {
-			if strings.HasPrefix(p, "geosite:") {
-				if !EnsureGeoSiteCode(listsDir, strings.TrimPrefix(p, "geosite:")) {
-					return nil, fmt.Errorf("неизвестная категория %s", p)
-				}
+			if _, _, _, err := ClassifyRouteToken(p); err != nil {
+				return nil, err
 			}
 		}
 		cleanTarget := strings.Join(parts, ", ")
 		entry := RouteEntry{
 			ID:     randID("r_"),
 			Kind:   "rule",
+			Name:   suggestRouteTitle(parts),
 			Target: cleanTarget,
 			Out:    out,
 			On:     true,
 		}
 		var vpnOn bool
 		_, err := ModifyState(statePath, func(st *State) error {
-			if out == "block" {
-				st.Routes = append([]RouteEntry{entry}, st.Routes...)
-			} else {
-				ins := 0
-				for ins < len(st.Routes) && st.Routes[ins].Out == "block" {
-					ins++
+			insertNewRoute(st, entry)
+			vpnOn = st.VpnOn
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		reloadRoutesOrApply(vpnOn, false, false, false)
+		return buildFull()
+
+	case "save_route":
+		_ = EnsureListsDir(listsDir)
+		id := str("id")
+		name := str("name")
+		kind := str("kind")
+		presetID := strings.ToLower(str("presetId"))
+		devices := normalizeDeviceKeys(strSlice("devices"))
+		allTraffic := boolVal("allTraffic", false)
+		rawTarget := str("target")
+		netStr := normalizeRouteNetwork(str("network"))
+		rawPorts := str("ports")
+		ports := normalizePortSpec(rawPorts)
+		if strings.TrimSpace(rawPorts) != "" && ports == "" {
+			return nil, errors.New("некорректные порты (пример: 443, 50000-65535)")
+		}
+		out := strings.ToLower(str("out"))
+		serverID := str("serverId")
+
+		stCheck, err := LoadState(statePath)
+		if err != nil {
+			return nil, err
+		}
+		if out == "server" {
+			if serverID == "" || stCheck.FindServer(serverID) == nil {
+				return nil, errors.New("выберите сервер для маршрута")
+			}
+		} else {
+			serverID = ""
+			if out != "proxy" && out != "direct" && out != "block" {
+				out = "proxy"
+			}
+		}
+
+		// Preserve preset identity when editing an existing preset route unless converted to custom targets.
+		var existing *RouteEntry
+		for i := range stCheck.Routes {
+			if id != "" && stCheck.Routes[i].ID == id {
+				existing = &stCheck.Routes[i]
+				break
+			}
+		}
+		if existing != nil && existing.Kind == "preset" && !allTraffic && rawTarget == "" {
+			kind = "preset"
+			presetID = existing.PresetID
+		}
+
+		var cleanTarget string
+		if kind == "preset" && len(PresetTokens(presetID)) > 0 {
+			if name == "" {
+				name = PresetDefaultTitle(presetID)
+			}
+			allTraffic = false
+		} else {
+			kind = "rule"
+			presetID = ""
+			if allTraffic {
+				if len(devices) == 0 && ports == "" && netStr == "" {
+					return nil, errors.New("для режима «Весь трафик» выберите устройство, порт или протокол")
 				}
-				st.Routes = append(st.Routes[:ins], append([]RouteEntry{entry}, st.Routes[ins:]...)...)
+			} else {
+				parts := splitRouteTargets(rawTarget)
+				if len(parts) == 0 {
+					return nil, errors.New("укажите сайты, категории или выберите «Весь трафик»")
+				}
+				for _, p := range parts {
+					if _, _, _, cerr := ClassifyRouteToken(p); cerr != nil {
+						return nil, cerr
+					}
+				}
+				cleanTarget = strings.Join(parts, ", ")
+				if name == "" {
+					name = suggestRouteTitle(parts)
+				}
+			}
+		}
+
+		var vpnOn bool
+		_, err = ModifyState(statePath, func(st *State) error {
+			onVal := true
+			if existingIdx := findRouteIndex(st, id); existingIdx >= 0 {
+				onVal = boolVal("on", st.Routes[existingIdx].On)
+				prevOut := st.Routes[existingIdx].Out
+				updated := RouteEntry{
+					ID:         st.Routes[existingIdx].ID,
+					Kind:       kind,
+					PresetID:   presetID,
+					Name:       name,
+					Devices:    devices,
+					AllTraffic: allTraffic,
+					Target:     cleanTarget,
+					Network:    netStr,
+					Ports:      ports,
+					Out:        out,
+					ServerID:   serverID,
+					On:         onVal,
+				}
+				st.Routes[existingIdx] = updated
+				if (prevOut == "block") != (out == "block") {
+					st.normalize()
+				}
+			} else {
+				if kind == "preset" {
+					id = "p_" + presetID
+					if existingIdx := findRouteIndex(st, id); existingIdx >= 0 {
+						st.Routes[existingIdx].Out = out
+						st.Routes[existingIdx].ServerID = serverID
+						st.Routes[existingIdx].Devices = devices
+						st.Routes[existingIdx].Network = netStr
+						st.Routes[existingIdx].Ports = ports
+						st.Routes[existingIdx].On = boolVal("on", true)
+						vpnOn = st.VpnOn
+						return nil
+					}
+				} else {
+					id = randID("r_")
+				}
+				insertNewRoute(st, RouteEntry{
+					ID:         id,
+					Kind:       kind,
+					PresetID:   presetID,
+					Name:       name,
+					Devices:    devices,
+					AllTraffic: allTraffic,
+					Target:     cleanTarget,
+					Network:    netStr,
+					Ports:      ports,
+					Out:        out,
+					ServerID:   serverID,
+					On:         boolVal("on", true),
+				})
 			}
 			vpnOn = st.VpnOn
 			return nil
@@ -889,16 +1142,27 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		return map[string]string{"rule": rule, "verdict": verdict}, nil
 
 	case "set_device":
-		id := str("id")
+		id := deviceKey(str("id"))
 		mode := str("mode")
+		srvID := str("serverId")
 		if id == "" {
 			return nil, errors.New("не указано устройство")
 		}
+		if mode == "server" && srvID != "" {
+			mode = "server:" + srvID
+		}
 		var vpnOn bool
 		_, err := ModifyState(statePath, func(st *State) error {
-			if mode == "proxy" || mode == "direct" {
-				st.DevModes[id] = mode
-			} else {
+			parsedMode, parsedSrv := parseDevModeValue(mode)
+			switch parsedMode {
+			case "proxy", "direct":
+				st.DevModes[id] = parsedMode
+			case "server":
+				if st.FindServer(parsedSrv) == nil {
+					return errors.New("сервер не найден")
+				}
+				st.DevModes[id] = "server:" + parsedSrv
+			default:
 				delete(st.DevModes, id)
 			}
 			vpnOn = st.VpnOn
@@ -907,11 +1171,236 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		if err != nil {
 			return nil, err
 		}
-		InvalidatePollCache(sockPath)
-		if vpnOn {
-			reloadFirewallOnly(true)
-		}
+		reloadRoutesOrApply(vpnOn, true, false, true)
 		return buildFull()
+
+	case "save_device":
+		prevID := deviceKey(str("id"))
+		name := str("name")
+		rawIP := str("ip")
+		rawMAC := deviceKey(str("mac"))
+		icon := normalizeDeviceIcon(str("icon"))
+		manual := boolVal("manual", false)
+
+		var cleanIP, cleanMAC string
+		if rawIP != "" {
+			addr, err := netip.ParseAddr(rawIP)
+			if err != nil || !addr.Is4() || addr.IsLoopback() {
+				return nil, errors.New("некорректный IPv4-адрес устройства")
+			}
+			cleanIP = addr.String()
+		}
+		if rawMAC != "" {
+			if !isValidMAC(rawMAC) {
+				return nil, errors.New("некорректный MAC-адрес (пример: AA:BB:CC:11:22:33)")
+			}
+			cleanMAC = rawMAC
+		}
+		if cleanIP == "" && cleanMAC == "" {
+			if isValidMAC(prevID) {
+				cleanMAC = prevID
+			} else if addr, err := netip.ParseAddr(prevID); err == nil && addr.Is4() && !addr.IsLoopback() {
+				cleanIP = addr.String()
+			} else {
+				return nil, errors.New("укажите IPv4 или MAC-адрес устройства")
+			}
+		}
+		newID := cleanMAC
+		if newID == "" {
+			newID = cleanIP
+		}
+
+		var vpnOn bool
+		_, err := ModifyState(statePath, func(st *State) error {
+			updated := false
+			for i := range st.CustomDevs {
+				cd := &st.CustomDevs[i]
+				if (prevID != "" && strings.EqualFold(cd.ID, prevID)) ||
+					strings.EqualFold(cd.ID, newID) ||
+					(cleanMAC != "" && strings.EqualFold(cd.MAC, cleanMAC)) ||
+					(cleanIP != "" && cd.MAC == "" && cd.IP == cleanIP) {
+					cd.ID = newID
+					cd.Name = name
+					if cleanIP != "" || manual {
+						cd.IP = cleanIP
+					}
+					if cleanMAC != "" || manual {
+						cd.MAC = cleanMAC
+					}
+					cd.Icon = icon
+					if manual {
+						cd.Manual = true
+					}
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				st.CustomDevs = append(st.CustomDevs, CustomDevice{
+					ID:     newID,
+					Name:   name,
+					IP:     cleanIP,
+					MAC:    cleanMAC,
+					Icon:   icon,
+					Manual: manual,
+				})
+			}
+			if prevID != "" && prevID != newID {
+				if m, ok := st.DevModes[prevID]; ok {
+					if _, exists := st.DevModes[newID]; !exists {
+						st.DevModes[newID] = m
+					}
+					delete(st.DevModes, prevID)
+				}
+				for ri := range st.Routes {
+					for di := range st.Routes[ri].Devices {
+						if strings.EqualFold(st.Routes[ri].Devices[di], prevID) {
+							st.Routes[ri].Devices[di] = newID
+						}
+					}
+				}
+			}
+			vpnOn = st.VpnOn
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		reloadRoutesOrApply(vpnOn, false, false, true)
+		return buildFull()
+
+	case "del_device":
+		id := deviceKey(str("id"))
+		if id == "" {
+			return nil, errors.New("не указано устройство")
+		}
+		var vpnOn bool
+		_, err := ModifyState(statePath, func(st *State) error {
+			kept := st.CustomDevs[:0]
+			for _, cd := range st.CustomDevs {
+				if strings.EqualFold(cd.ID, id) || (cd.MAC != "" && strings.EqualFold(cd.MAC, id)) || (cd.IP != "" && cd.IP == id) {
+					delete(st.DevModes, strings.ToLower(cd.ID))
+					if cd.IP != "" {
+						delete(st.DevModes, cd.IP)
+					}
+					continue
+				}
+				kept = append(kept, cd)
+			}
+			st.CustomDevs = kept
+			delete(st.DevModes, id)
+			vpnOn = st.VpnOn
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		reloadRoutesOrApply(vpnOn, false, false, true)
+		return buildFull()
+
+	case "probe_exit_ip":
+		ip, cc := QueryDaemonExitIP(sockPath, boolVal("force", false))
+		return map[string]string{"exitIp": ip, "exitCountry": cc}, nil
+
+	case "export_backup":
+		st, err := LoadState(statePath)
+		if err != nil {
+			return nil, err
+		}
+		b, err := ExportRouterBackup(st)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{
+			"filename": "keqwrt-backup-" + time.Now().Format("2006-01-02") + ".json",
+			"content":  string(b),
+		}, nil
+
+	case "stage_backup":
+		stagePath := backupStagePath(sockPath)
+		if boolVal("reset", false) {
+			_ = os.Remove(stagePath)
+		}
+		chunkStr := strings.TrimSpace(str("chunk"))
+		if chunkStr == "" {
+			return map[string]bool{"ok": true}, nil
+		}
+		rawChunk, err := base64.StdEncoding.DecodeString(chunkStr)
+		if err != nil {
+			rawChunk, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(chunkStr, "="))
+			if err != nil {
+				return nil, errors.New("ошибка передачи блока резервной копии")
+			}
+		}
+		_ = os.MkdirAll(filepath.Dir(stagePath), 0755)
+		if info, serr := os.Stat(stagePath); serr == nil && info.Size()+int64(len(rawChunk)) > 16<<20 {
+			_ = os.Remove(stagePath)
+			return nil, errors.New("файл резервной копии превышает 16 МБ")
+		}
+		f, err := os.OpenFile(stagePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return nil, err
+		}
+		_, werr := f.Write(rawChunk)
+		_ = f.Close()
+		if werr != nil {
+			return nil, werr
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "inspect_backup":
+		_ = EnsureListsDir(listsDir)
+		rawBytes, err := readBackupRPCBytes(str("data"), boolVal("staged", false), sockPath, false)
+		if err != nil {
+			return nil, err
+		}
+		return InspectBackupPayload(rawBytes, statePath, sockPath)
+
+	case "import_backup":
+		_ = EnsureListsDir(listsDir)
+		rawBytes, err := readBackupRPCBytes(str("data"), boolVal("staged", false), sockPath, true)
+		if err != nil {
+			return nil, err
+		}
+		mode := str("mode")
+		var summary *BackupSummary
+		var vpnOn, srvChanged, hasServers bool
+		_, err = ModifyState(statePath, func(st *State) error {
+			ApplyPingsCache(st, sockPath)
+			prevSrv := st.ServerID
+			var ierr error
+			summary, ierr = ApplyBackupImport(st, rawBytes, mode, statePath, sockPath)
+			if ierr != nil {
+				return ierr
+			}
+			hasServers = len(st.AllServers()) > 0
+			vpnOn = st.VpnOn
+			srvChanged = st.ServerID != prevSrv
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		InvalidatePollCache(sockPath)
+		if !vpnOn {
+			applyServiceState(false, false)
+		} else {
+			if srvChanged {
+				switchOrApply(true, true)
+			}
+			reloadRoutesOrApply(true, false, false, true)
+		}
+		if hasServers {
+			TriggerBackgroundPing(statePath, sockPath, "")
+		}
+		view, verr := buildFull()
+		if verr != nil {
+			return nil, verr
+		}
+		return map[string]interface{}{
+			"summary": summary,
+			"view":    view,
+		}, nil
 
 	case "connections":
 		return map[string]interface{}{
@@ -987,11 +1476,58 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 
 func ensureAdsListFetched(listsDir string) {
 	effDir := EffectiveListsDir(listsDir)
-	p := effDir + "/ads.dat"
+	p := filepath.Join(effDir, "ads.dat")
 	if info, err := os.Stat(p); err == nil && info.Size() > 1024 {
 		return
 	}
 	_ = refreshAdsList(effDir)
+}
+
+func findRouteIndex(st *State, id string) int {
+	if st == nil || id == "" {
+		return -1
+	}
+	for i := range st.Routes {
+		if st.Routes[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func insertNewRoute(st *State, entry RouteEntry) {
+	if entry.Out == "block" {
+		st.Routes = append([]RouteEntry{entry}, st.Routes...)
+		return
+	}
+	ins := 0
+	for ins < len(st.Routes) && st.Routes[ins].Out == "block" {
+		ins++
+	}
+	st.Routes = append(st.Routes[:ins], append([]RouteEntry{entry}, st.Routes[ins:]...)...)
+}
+
+func backupStagePath(sockPath string) string {
+	dir := DefaultRunDir
+	if sockPath != "" {
+		dir = filepath.Dir(sockPath)
+	}
+	return filepath.Join(dir, "import.stage")
+}
+
+func readBackupRPCBytes(rawData string, staged bool, sockPath string, cleanupStage bool) ([]byte, error) {
+	if staged {
+		p := backupStagePath(sockPath)
+		if cleanupStage {
+			defer os.Remove(p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) == 0 {
+			return nil, errors.New("временный файл резервной копии не найден, выберите файл заново")
+		}
+		return b, nil
+	}
+	return DecodeBackupInput(rawData)
 }
 
 func moveRouteInSection(st *State, id, dir, beforeID string) {

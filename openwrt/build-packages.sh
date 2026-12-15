@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-DEFAULT_VER="0.1.3"
+DEFAULT_VER="0.2.2"
 [ -f "$ROOT/VERSION" ] && DEFAULT_VER="$(tr -d ' \r\n' < "$ROOT/VERSION")"
 VERSION="${VERSION:-$DEFAULT_VER}"
 ARCHS="${*:-arm64 armv7 mipsle mips amd64}"
@@ -14,25 +14,36 @@ DIST="$ROOT/dist"
 rm -rf "$DIST"
 mkdir -p "$DIST" "$ROOT/bin" "$ROOT/bin-sqfs"
 
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-	echo "[1/4] Building xray-lite ($ARCHS)..."
-	BUILD_FULL="${BUILD_FULL:-0}" bash "$ROOT/build.sh" $ARCHS
-else
-	echo "[1/4] Using prebuilt ./bin/lite-* binaries..."
-fi
-
-echo "[2/4] Packing squashfs images (xz, 1M block, no BCJ filters)..."
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-for a in $ARCHS; do
-	mkdir -p "$WORK/sqfs-$a"
-	cp "$ROOT/bin/lite-$a" "$WORK/sqfs-$a/xray"
-	chmod 0755 "$WORK/sqfs-$a/xray"
-	rm -f "$ROOT/bin-sqfs/lite-$a.sqfs"
-	mksquashfs "$WORK/sqfs-$a" "$ROOT/bin-sqfs/lite-$a.sqfs" \
-		-comp xz -b 1M -Xdict-size 100% -noappend -quiet -no-progress -all-root >/dev/null
-done
+if [ "${SKIP_SQFS:-0}" = "1" ]; then
+	echo "[1/4] Using prebuilt ./bin-sqfs/lite-*.sqfs images..."
+	for a in $ARCHS; do
+		if [ ! -s "$ROOT/bin-sqfs/lite-$a.sqfs" ]; then
+			echo "missing prebuilt squashfs core: bin-sqfs/lite-$a.sqfs" >&2
+			exit 1
+		fi
+	done
+	echo "[2/4] Skipping squashfs repack..."
+else
+	if [ "${SKIP_BUILD:-0}" != "1" ]; then
+		echo "[1/4] Building xray-lite ($ARCHS)..."
+		BUILD_FULL="${BUILD_FULL:-0}" bash "$ROOT/build.sh" $ARCHS
+	else
+		echo "[1/4] Using prebuilt ./bin/lite-* binaries..."
+	fi
+
+	echo "[2/4] Packing squashfs images (xz, 1M block, no BCJ filters)..."
+	for a in $ARCHS; do
+		mkdir -p "$WORK/sqfs-$a"
+		cp "$ROOT/bin/lite-$a" "$WORK/sqfs-$a/xray"
+		chmod 0755 "$WORK/sqfs-$a/xray"
+		rm -f "$ROOT/bin-sqfs/lite-$a.sqfs"
+		mksquashfs "$WORK/sqfs-$a" "$ROOT/bin-sqfs/lite-$a.sqfs" \
+			-comp xz -b 1M -Xdict-size 100% -noappend -quiet -no-progress -all-root >/dev/null
+	done
+fi
 
 # Helper: build standard OpenWrt opkg 2.0 .ipk (outer tar.gz with debian-binary, control.tar.gz, data.tar.gz)
 make_ipk() {
@@ -121,12 +132,10 @@ APK_BIN="$(ensure_apk_mkpkg)"
 cat > "$WORK/apk-postinst.sh" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-chmod 0755 /etc/init.d/keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/keqwrt/ipv6.sh /usr/libexec/rpcd/luci.keqwrt 2>/dev/null || true
-grep -q '^/etc/keqwrt$' /etc/sysupgrade.conf 2>/dev/null || echo '/etc/keqwrt' >> /etc/sysupgrade.conf
+chmod 0755 /etc/init.d/keqwrt /etc/uci-defaults/99-keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/keqwrt/ipv6.sh /usr/libexec/keqwrt/update.sh /usr/libexec/rpcd/luci.keqwrt 2>/dev/null || true
+[ -x /etc/uci-defaults/99-keqwrt ] && /etc/uci-defaults/99-keqwrt
 rm -f /etc/uci-defaults/99-keqwrt
 /etc/init.d/keqwrt enable >/dev/null 2>&1 || true
-/etc/init.d/rpcd restart >/dev/null 2>&1 || true
-rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache* 2>/dev/null || true
 exit 0
 EOF
 
@@ -178,6 +187,8 @@ EOF
 		"$BDIR/etc/init.d/keqwrt" \
 		"$BDIR/etc/uci-defaults/99-keqwrt" \
 		"$BDIR/usr/libexec/keqwrt/firewall.sh" \
+		"$BDIR/usr/libexec/keqwrt/ipv6.sh" \
+		"$BDIR/usr/libexec/keqwrt/update.sh" \
 		"$BDIR/usr/libexec/rpcd/luci.keqwrt"
 	chmod 0644 "$BDIR/usr/share/keqwrt/xray.sqfs"
 
@@ -203,6 +214,9 @@ done
 for script in install.sh uninstall.sh; do
 	cp "$ROOT/openwrt/$script" "$DIST/$script"
 	sed -i 's/\r$//' "$DIST/$script"
+	if [ "$script" = install.sh ]; then
+		sed -i "s|^VER=.*|VER=\"\${KEQWRT_VERSION:-$VERSION}\"|" "$DIST/$script"
+	fi
 	chmod 0755 "$DIST/$script"
 done
 

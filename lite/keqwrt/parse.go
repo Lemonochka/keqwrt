@@ -18,10 +18,15 @@ import (
 	"unicode/utf8"
 )
 
-const clientUserAgent = "keqwrt/0.1.3 (Xray)"
+const clientUserAgent = "keqwrt/0.2.2 (Xray)"
+
+// A UTF-8 BOM belongs to the text envelope, not the first URI or INI section.
+func trimInputText(s string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "\uFEFF"))
+}
 
 func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
-	raw = strings.TrimSpace(raw)
+	raw = trimInputText(raw)
 	if raw == "" {
 		return "", nil, errors.New("пустой ввод")
 	}
@@ -35,6 +40,13 @@ func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 		return "", []ServerNode{srv}, nil
 	}
 
+	// Raw Xray JSON config with outbounds (e.g. from keqdroid backups or manual paste).
+	if strings.HasPrefix(raw, "{") {
+		if jsonSrvs, ok := tryParseXrayJSONConfig(raw); ok && len(jsonSrvs) > 0 {
+			return "", dedupeServers(jsonSrvs, nil), nil
+		}
+	}
+
 	// Single https:// subscription URL.
 	lines := splitNonEmptyLines(raw)
 	if len(lines) == 1 && (strings.HasPrefix(lines[0], "https://") || strings.HasPrefix(lines[0], "http://")) {
@@ -44,6 +56,7 @@ func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 	// Try base64-encoded block if no URI scheme is visible.
 	if !strings.Contains(raw, "://") {
 		if dec, ok := tryBase64Decode(raw); ok {
+			dec = trimInputText(dec)
 			if strings.Contains(dec, "[Interface]") && strings.Contains(dec, "[Peer]") {
 				srv, err := parseWGIni(dec, "")
 				if err != nil {
@@ -56,7 +69,6 @@ func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 	}
 
 	var firstErr error
-	seen := map[string]bool{}
 	for _, line := range lines {
 		srv, perr := ParseServerURI(line)
 		if perr != nil {
@@ -68,13 +80,9 @@ func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 			}
 			continue
 		}
-		base := srv.ID
-		for dup := 2; seen[srv.ID]; dup++ {
-			srv.ID = fmt.Sprintf("%s_%d", base, dup)
-		}
-		seen[srv.ID] = true
 		servers = append(servers, srv)
 	}
+	servers = dedupeServers(servers, nil)
 	if len(servers) == 0 {
 		if firstErr != nil {
 			return "", nil, firstErr
@@ -86,7 +94,7 @@ func ParseInput(raw string) (subURL string, servers []ServerNode, err error) {
 
 // Preserve raw spaces and secondary '#' inside URI fragments (#🇷🇺 Сервер #1).
 func ParseServerURI(line string) (ServerNode, error) {
-	line = strings.TrimSpace(line)
+	line = trimInputText(line)
 	head, frag, hasFrag := strings.Cut(line, "#")
 	head = strings.TrimSpace(head)
 
@@ -509,6 +517,7 @@ var awgAllowedKeys = map[string]bool{
 
 func parseWGIni(raw, fallbackName string) (ServerNode, error) {
 	section := ""
+	seenPeer := false
 	var privKey, pubKey, psk, endpoint, commentName string
 	var addrs, dnsList []string
 	var mtu int32 = 1420
@@ -529,8 +538,17 @@ func parseWGIni(raw, fallbackName string) (ServerNode, error) {
 			}
 			continue
 		}
+		// wg(8) discards everything after '#', including on section lines.
+		trimmed, _, _ = strings.Cut(trimmed, "#")
+		trimmed = strings.TrimSpace(trimmed)
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			if section == "peer" {
+				if seenPeer {
+					return ServerNode{}, errors.New("AmneziaWG/WireGuard: поддерживается только один [Peer] в конфиге")
+				}
+				seenPeer = true
+			}
 			continue
 		}
 		k, v, ok := strings.Cut(trimmed, "=")
@@ -676,6 +694,376 @@ func fetchSubscription(subURL, existingID, statePath, sockPath string, identity 
 	}, nil
 }
 
+// sameServerKey hashes all connection parameters of a node except its display name/flag so identical servers under different channel tags collapse cleanly.
+func sameServerKey(srv *ServerNode) string {
+	if srv == nil {
+		return ""
+	}
+	return stableNodeID(
+		strings.ToLower(srv.Proto),
+		strings.ToLower(strings.TrimSpace(srv.Address)),
+		srv.Port,
+		srv.UUID,
+		srv.Flow,
+		srv.Encryption,
+		srv.Transport,
+		srv.XHTTPPath,
+		srv.XHTTPHost,
+		srv.XHTTPMode,
+		srv.XHTTPExtra,
+		srv.ServiceName,
+		srv.Authority,
+		srv.MultiMode,
+		srv.WSPath,
+		srv.WSHost,
+		srv.EarlyData,
+		srv.HeaderType,
+		srv.HTTPMethod,
+		srv.KCPMTU,
+		srv.KCPTTI,
+		srv.KCPSeed,
+		srv.Security,
+		strings.ToLower(strings.TrimSpace(srv.SNI)),
+		srv.FP,
+		srv.ALPN,
+		srv.RealityPBK,
+		srv.RealitySID,
+		srv.RealitySPX,
+		srv.RealityPQV,
+		srv.CertPinHex,
+		srv.AllowInsecure,
+		srv.VerifyPeerName,
+		srv.Hy2Auth,
+		srv.Hy2Obfs,
+		srv.Hy2ObfsPass,
+		srv.Hy2MPort,
+		srv.Hy2HopInt,
+		srv.Hy2Up,
+		srv.Hy2Down,
+		srv.WGPrivKey,
+		srv.WGPubKey,
+		srv.WGPSK,
+		strings.Join(srv.WGAddresses, ","),
+		strings.Join(srv.WGDNS, ","),
+		srv.WGMTU,
+		srv.WGKeepAlive,
+		srv.WGAmnezia,
+	)
+}
+
+func dedupeServers(servers []ServerNode, preferredIDs map[string]bool) []ServerNode {
+	if len(servers) == 0 {
+		return nil
+	}
+	idxByKey := make(map[string]int, len(servers))
+	out := make([]ServerNode, 0, len(servers))
+	for _, srv := range servers {
+		if srv.ID == "" {
+			srv.ID = computeServerNodeID(&srv)
+		}
+		key := sameServerKey(&srv)
+		if prevIdx, dup := idxByKey[key]; dup {
+			if len(preferredIDs) > 0 && preferredIDs[srv.ID] && !preferredIDs[out[prevIdx].ID] {
+				out[prevIdx] = srv
+			}
+			continue
+		}
+		idxByKey[key] = len(out)
+		out = append(out, srv)
+	}
+	seenID := make(map[string]bool, len(out))
+	for i := range out {
+		base := out[i].ID
+		for dup := 2; seenID[out[i].ID]; dup++ {
+			out[i].ID = fmt.Sprintf("%s_%d", base, dup)
+		}
+		seenID[out[i].ID] = true
+	}
+	return out
+}
+
+func preferredServerIDSet(st *State) map[string]bool {
+	m := map[string]bool{}
+	if st == nil {
+		return m
+	}
+	if st.ServerID != "" {
+		m[st.ServerID] = true
+	}
+	for _, rt := range st.Routes {
+		if rt.ServerID != "" {
+			m[rt.ServerID] = true
+		}
+	}
+	for _, rawMode := range st.DevModes {
+		if mode, sid := parseDevModeValue(rawMode); mode == "server" && sid != "" {
+			m[sid] = true
+		}
+	}
+	return m
+}
+
+// IDs are used by routes, device pins and the active selection. A short ID
+// derived from a title and only some transport fields isn't a connection key.
+// Reserve unchanged connections before assigning IDs to new entries, so a
+// provider's reorder, relabel or insertion cannot move an existing binding.
+func keepSubscriptionIDs(st *State, prev []ServerNode, next *Subscription) {
+	used := make(map[string]bool)
+	if st != nil {
+		for _, sub := range st.Subs {
+			if sub.ID != next.ID {
+				for i := range sub.Servers {
+					used[sub.Servers[i].ID] = true
+				}
+			}
+		}
+	}
+	byKey := make(map[string]string, len(prev))
+	for i := range prev {
+		byKey[sameServerKey(&prev[i])] = prev[i].ID
+	}
+	var fresh []int
+	for i := range next.Servers {
+		n := &next.Servers[i]
+		if len(byKey) != 0 {
+			if id := byKey[sameServerKey(n)]; id != "" && !used[id] {
+				n.ID = id
+				used[id] = true
+				continue
+			}
+		}
+		fresh = append(fresh, i)
+	}
+	for _, i := range fresh {
+		n := &next.Servers[i]
+		if used[n.ID] {
+			base := computeServerNodeID(n)
+			n.ID = base
+			for dup := 2; used[n.ID]; dup++ {
+				n.ID = fmt.Sprintf("%s_%d", base, dup)
+			}
+		}
+		used[n.ID] = true
+	}
+}
+
+// A changed Host, TLS pin, etc. must update the running proxy even if the
+// selected ID stays the same. Cosmetic name changes alone need no switch.
+func activeConnectionKey(st *State) string {
+	return st.ServerID + "|" + sameServerKey(st.ActiveServer())
+}
+
+func mergeRefreshedSubscription(prev, next Subscription, st *State) Subscription {
+	if prev.CustomName && strings.TrimSpace(prev.Name) != "" {
+		next.Name = prev.Name
+		next.CustomName = true
+	}
+	if prev.AutoUpdate != "" {
+		next.AutoUpdate = prev.AutoUpdate
+	}
+	// fetchSubscription already deduplicates entries through ParseInput.
+	keepSubscriptionIDs(st, prev.Servers, &next)
+	return next
+}
+
+func tryParseXrayJSONConfig(raw string) ([]ServerNode, bool) {
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc == nil {
+		return nil, false
+	}
+	rawOuts, ok := doc["outbounds"].([]interface{})
+	if !ok || len(rawOuts) == 0 {
+		return nil, false
+	}
+	topRemark := ""
+	for _, rk := range []string{"remarks", "remark", "name"} {
+		if s, ok := doc[rk].(string); ok && strings.TrimSpace(s) != "" {
+			topRemark = strings.TrimSpace(s)
+			break
+		}
+	}
+	var out []ServerNode
+	for _, item := range rawOuts {
+		ob, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		proto, _ := ob["protocol"].(string)
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "vless":
+			if srv, ok := parseXrayJSONVLESS(ob, topRemark); ok {
+				out = append(out, srv)
+			}
+		}
+	}
+	return out, len(out) > 0
+}
+
+func parseXrayJSONVLESS(ob map[string]interface{}, fallbackName string) (ServerNode, bool) {
+	settings, _ := ob["settings"].(map[string]interface{})
+	if settings == nil {
+		return ServerNode{}, false
+	}
+	var vn map[string]interface{}
+	if vnextList, ok := settings["vnext"].([]interface{}); ok && len(vnextList) > 0 {
+		vn, _ = vnextList[0].(map[string]interface{})
+	} else {
+		vn = settings
+	}
+	addr, _ := vn["address"].(string)
+	addr = strings.TrimSpace(addr)
+	var port uint16 = 443
+	if p, ok := vn["port"].(float64); ok && p > 0 && p <= 65535 {
+		port = uint16(p)
+	}
+	// Current Xray JSON puts the VLESS account directly in settings.
+	// Older exports nest it under vnext[0].users[0].
+	user := vn
+	if users, ok := vn["users"].([]interface{}); ok && len(users) > 0 {
+		user, _ = users[0].(map[string]interface{})
+	}
+	uuid, _ := user["id"].(string)
+	uuid = strings.TrimSpace(uuid)
+	if addr == "" || uuid == "" {
+		return ServerNode{}, false
+	}
+	flow, _ := user["flow"].(string)
+	enc, _ := user["encryption"].(string)
+	if enc == "" {
+		enc = "none"
+	}
+	stream, _ := ob["streamSettings"].(map[string]interface{})
+	netType := "tcp"
+	sec := "none"
+	if stream != nil {
+		if n, _ := stream["network"].(string); n != "" {
+			switch strings.ToLower(strings.TrimSpace(n)) {
+			case "tcp", "raw":
+				netType = "tcp"
+			case "xhttp", "splithttp":
+				netType = "xhttp"
+			case "grpc", "gun":
+				netType = "grpc"
+			case "ws", "websocket":
+				netType = "ws"
+			case "httpupgrade":
+				netType = "httpupgrade"
+			case "kcp", "mkcp":
+				netType = "kcp"
+			default:
+				return ServerNode{}, false
+			}
+		}
+		if s, _ := stream["security"].(string); s != "" {
+			sec = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	name, flag := cleanNameAndFlag(fallbackName, addr)
+	srv := ServerNode{
+		Name:       name,
+		Flag:       flag,
+		Proto:      "VLESS",
+		Address:    addr,
+		Port:       port,
+		UUID:       uuid,
+		Flow:       flow,
+		Encryption: enc,
+		Transport:  netType,
+		Security:   sec,
+	}
+	if stream != nil {
+		switch sec {
+		case "reality":
+			if rs, _ := stream["realitySettings"].(map[string]interface{}); rs != nil {
+				srv.SNI, _ = rs["serverName"].(string)
+				srv.FP, _ = rs["fingerprint"].(string)
+				srv.RealityPBK, _ = rs["password"].(string)
+				if srv.RealityPBK == "" {
+					srv.RealityPBK, _ = rs["publicKey"].(string)
+				}
+				srv.RealitySID, _ = rs["shortId"].(string)
+				srv.RealitySPX, _ = rs["spiderX"].(string)
+				srv.RealityPQV, _ = rs["mldsa65Verify"].(string)
+			}
+			if srv.RealityPBK == "" {
+				return ServerNode{}, false
+			}
+		case "tls":
+			if ts, _ := stream["tlsSettings"].(map[string]interface{}); ts != nil {
+				srv.SNI, _ = ts["serverName"].(string)
+				srv.FP, _ = ts["fingerprint"].(string)
+				srv.AllowInsecure, _ = ts["allowInsecure"].(bool)
+				srv.VerifyPeerName, _ = ts["verifyPeerCertByName"].(string)
+				if rawPin, present := ts["pinnedPeerCertSha256"]; present {
+					pin, ok := rawPin.(string)
+					srv.CertPinHex = normalizeCertPin(pin)
+					if !ok || (pin != "" && srv.CertPinHex == "") {
+						// ServerNode supports one pin; never drop a supplied pin silently.
+						return ServerNode{}, false
+					}
+				}
+				if alpn, ok := ts["alpn"].([]interface{}); ok {
+					var parts []string
+					for _, a := range alpn {
+						if s, ok := a.(string); ok && s != "" {
+							parts = append(parts, s)
+						}
+					}
+					srv.ALPN = strings.Join(parts, ",")
+				}
+			}
+		}
+		switch netType {
+		case "xhttp":
+			xs, _ := stream["xhttpSettings"].(map[string]interface{})
+			if xs == nil {
+				xs, _ = stream["splithttpSettings"].(map[string]interface{})
+			}
+			if xs != nil {
+				srv.XHTTPPath, _ = xs["path"].(string)
+				srv.XHTTPHost, _ = xs["host"].(string)
+				srv.XHTTPMode, _ = xs["mode"].(string)
+			}
+		case "grpc":
+			if gs, _ := stream["grpcSettings"].(map[string]interface{}); gs != nil {
+				srv.ServiceName, _ = gs["serviceName"].(string)
+				srv.Authority, _ = gs["authority"].(string)
+				srv.MultiMode, _ = gs["multiMode"].(bool)
+			}
+		case "ws":
+			if ws, _ := stream["wsSettings"].(map[string]interface{}); ws != nil {
+				path, _ := ws["path"].(string)
+				srv.WSPath, srv.EarlyData = extractEarlyData(path, "")
+				srv.WSHost, _ = ws["host"].(string)
+				if srv.WSHost == "" {
+					headers, _ := ws["headers"].(map[string]interface{})
+					for k, v := range headers {
+						if strings.EqualFold(k, "host") {
+							srv.WSHost, _ = v.(string)
+							break
+						}
+					}
+				}
+			}
+		case "httpupgrade":
+			if hu, _ := stream["httpupgradeSettings"].(map[string]interface{}); hu != nil {
+				path, _ := hu["path"].(string)
+				srv.WSPath, srv.EarlyData = extractEarlyData(path, "")
+				srv.WSHost, _ = hu["host"].(string)
+			}
+		}
+	}
+	if srv.FP == "" {
+		srv.FP = "chrome"
+	}
+	srv.ID = computeServerNodeID(&srv)
+	return srv, true
+}
+
+const maxFetchBytes = 4 << 20
+
+var errFetchTooLarge = errors.New("размер ответа превышает 4 МиБ")
+
 type subscriptionFetch struct {
 	hwid     string
 	model    string
@@ -716,12 +1104,19 @@ func readURLWithFallback(rawURL string, timeout time.Duration, subscription *sub
 		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
-		return resp.Header, read(io.LimitReader(resp.Body, 4<<20))
+		// At precisely the cap a plain LimitReader disguises truncation as
+		// success. Consume one sentinel byte and fail before replacing state.
+		limited := &io.LimitedReader{R: resp.Body, N: maxFetchBytes + 1}
+		readErr := read(limited)
+		if limited.N == 0 {
+			return nil, errFetchTooLarge
+		}
+		return resp.Header, readErr
 	}
 	resp, err := client.Do(req)
 	if err == nil {
 		header, readErr := readResponse(resp)
-		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit {
+		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit || readErr == errFetchTooLarge {
 			return header, readErr
 		}
 		err = readErr
@@ -730,7 +1125,7 @@ func readURLWithFallback(rawURL string, timeout time.Duration, subscription *sub
 	// Direct failed (likely ISP block): retry via running xray-lite control socket.
 	if resp, perr := fetchViaDaemonTunnel(rawURL, subscription); perr == nil {
 		header, readErr := readResponse(resp)
-		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit {
+		if readErr == nil || readErr == errHWIDRequired || readErr == errHWIDLimit || readErr == errFetchTooLarge {
 			return header, readErr
 		}
 	}
@@ -811,6 +1206,9 @@ func splitNonEmptyLines(s string) []string {
 
 func splitHostPortDefault(hostport string, defPort uint16) (string, uint16, error) {
 	if host, portStr, err := net.SplitHostPort(hostport); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return "", 0, errors.New("пустой адрес сервера")
+		}
 		p, err := strconv.ParseUint(portStr, 10, 16)
 		if err != nil || p == 0 {
 			return "", 0, errors.New("некорректный порт")
@@ -892,9 +1290,11 @@ func normalizeCertPin(pin string) string {
 		return ""
 	}
 	low := strings.ToLower(pin)
-	low = strings.TrimPrefix(low, "sha256/")
-	low = strings.TrimPrefix(low, "sha256:")
-	cleanHex := strings.ReplaceAll(low, ":", "")
+	if strings.HasPrefix(low, "sha256/") || strings.HasPrefix(low, "sha256:") {
+		// Strip the prefix on the original: base64 is case-sensitive.
+		pin = pin[len("sha256/"):]
+	}
+	cleanHex := strings.ReplaceAll(strings.ToLower(pin), ":", "")
 	if len(cleanHex) == 64 {
 		if _, err := hex.DecodeString(cleanHex); err == nil {
 			return cleanHex

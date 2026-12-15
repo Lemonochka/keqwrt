@@ -12,12 +12,12 @@ pause_hw_offload() {
 	command -v uci >/dev/null 2>&1 || return 0
 	HW=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
 	if [ "$HW" = "1" ]; then
-		mkdir -p /etc/keqwrt
-		echo "1" > "$HW_SAVE"
-		uci -q set firewall.@defaults[0].flow_offloading_hw='0'
-		uci -q commit firewall
-		/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || true
-		logger -t keqwrt "paused hardware flow offloading while VPN is active"
+		mkdir -p /etc/keqwrt || return 1
+		echo "1" > "$HW_SAVE" || return 1
+		uci -q set firewall.@defaults[0].flow_offloading_hw='0' || return 1
+		uci -q commit firewall || return 1
+		/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || return 1
+		logger -t keqwrt "paused hardware flow offloading while VPN is active" || true
 	fi
 }
 
@@ -25,20 +25,33 @@ restore_hw_offload() {
 	if [ ! -f "$HW_SAVE" ] && [ ! -f "$LEGACY_HW_SAVE" ]; then
 		return 0
 	fi
-	rm -f "$HW_SAVE" "$LEGACY_HW_SAVE"
-	command -v uci >/dev/null 2>&1 || return 0
-	uci -q set firewall.@defaults[0].flow_offloading_hw='1'
-	uci -q commit firewall
-	/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || true
-	logger -t keqwrt "restored hardware flow offloading"
+	# Do not lose the saved setting if a commit or reload needs to be retried.
+	command -v uci >/dev/null 2>&1 || return 1
+	uci -q set firewall.@defaults[0].flow_offloading_hw='1' || return 1
+	uci -q commit firewall || return 1
+	/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || return 1
+	rm -f "$HW_SAVE" "$LEGACY_HW_SAVE" || return 1
+	logger -t keqwrt "restored hardware flow offloading" || true
+}
+
+# Other packages can have unrelated routes in the same numeric table.
+remove_policy() {
+	ip "$1" rule del fwmark 0x1 lookup 100 priority 100 2>/dev/null || return 0
+	ip "$1" route del local "$2" dev lo table 100 2>/dev/null || true
+}
+
+install_policy() {
+	remove_policy "$1" "$2"
+	ip "$1" route add local "$2" dev lo table 100 || return 1
+	ip "$1" rule add fwmark 0x1 lookup 100 priority 100 && return 0
+	ip "$1" route del local "$2" dev lo table 100 2>/dev/null || true
+	return 1
 }
 
 clean_rules() {
 	nft delete table inet keqwrt 2>/dev/null || true
-	ip rule del fwmark 0x1 lookup 100 2>/dev/null || true
-	ip route flush table 100 2>/dev/null || true
-	ip -6 rule del fwmark 0x1 lookup 100 2>/dev/null || true
-	ip -6 route flush table 100 2>/dev/null || true
+	remove_policy -4 0.0.0.0/0
+	remove_policy -6 ::/0
 }
 
 flush_wan_conntrack() {
@@ -64,18 +77,24 @@ detect_wan_dev() {
 
 apply_rules() {
 	[ -x "$XRAY_BIN" ] || return 1
-	eval "$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null)"
-	if [ "${VPN_ON:-0}" != "1" ]; then
+	# A failed or empty ctl response is not an explicit request to stop.
+	VPN_ON=
+	vars=$("$XRAY_BIN" ctl firewall-vars -state "$STATE_FILE" 2>/dev/null) || return 1
+	eval "$vars" || return 1
+	if [ "$VPN_ON" = "0" ]; then
 		clean_rules
-		restore_hw_offload
+		restore_hw_offload || return 1
 		return 0
 	fi
-
-	pause_hw_offload
-	clean_rules
+	[ "$VPN_ON" = "1" ] && [ -n "$TPROXY_PORT" ] && [ -n "$DEV_PROXY_PORT" ] &&
+		[ -n "$DNS_PORT" ] && [ -n "$FWMARK" ] || return 1
 
 	MODE="tproxy"
-	[ -f "$RUN_DIR/mode" ] && MODE=$(cat "$RUN_DIR/mode")
+	if [ -f "$RUN_DIR/mode" ]; then
+		MODE=$(cat "$RUN_DIR/mode") || return 1
+		case "$MODE" in tproxy|redirect) ;; *) return 1 ;; esac
+	fi
+	pause_hw_offload || return 1
 	EXTRA_LOCAL=$(local_v4_addrs)
 	EXTRA_LOCAL6=$(local_v6_addrs)
 	WAN_DEV=$(detect_wan_dev)
@@ -87,10 +106,20 @@ apply_rules() {
 	DIRECT_RULE=""
 	[ -n "$DIRECT_IPS" ] && DIRECT_RULE="ip saddr { $DIRECT_IPS } return"
 
+	LAN4="ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }"
 	DNS_CHAIN=""
+	DNS_RETURN=""
 	if [ "${HIJACK_DNS:-1}" = "1" ]; then
+		# mangle runs before dstnat: reserve precisely the same DNS matches
+		# for dns_hijack instead of assigning them to a TProxy socket first.
+		DNS_RETURN="
+		$LAN4 udp dport 53 return
+		$LAN4 tcp dport 53 return"
 		DNS_V6=""
 		if [ "${IPV6_DISABLED:-0}" != "1" ]; then
+			DNS_RETURN="$DNS_RETURN
+		meta nfproto ipv6 udp dport 53 return
+		meta nfproto ipv6 tcp dport 53 return"
 			DNS_V6="
 		meta nfproto ipv6 udp dport 53 redirect to :$DNS_PORT
 		meta nfproto ipv6 tcp dport 53 redirect to :$DNS_PORT"
@@ -103,8 +132,8 @@ apply_rules() {
 		$WAN_GUARD
 		$DIRECT_MAC_RULE
 		$DIRECT_RULE
-		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 53 redirect to :$DNS_PORT
-		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 53 redirect to :$DNS_PORT
+		$LAN4 udp dport 53 redirect to :$DNS_PORT
+		$LAN4 tcp dport 53 redirect to :$DNS_PORT
 		$DNS_V6
 	}"
 	fi
@@ -127,14 +156,13 @@ apply_rules() {
 		$KS_V6"
 	fi
 
+	# Replace just our table in one nft transaction, even on first start.
+	# Keep the old table and policy routes intact if nft rejects the batch.
 	if [ "$MODE" = "tproxy" ]; then
-		ip rule add fwmark 0x1 lookup 100 priority 100
-		ip route add local 0.0.0.0/0 dev lo table 100
-		if [ "${IPV6:-0}" = "1" ]; then
-			ip -6 rule add fwmark 0x1 lookup 100 priority 100 2>/dev/null || true
-			ip -6 route add local ::/0 dev lo table 100 2>/dev/null || true
+		PROXY_MAC_RULE=""
+		if [ -n "${PROXY_MACS:-}" ]; then
+			PROXY_MAC_RULE="ether saddr { $PROXY_MACS } $LAN4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$DEV_PROXY_PORT meta mark set 0x1 accept"
 		fi
-
 		PROXY_DEV_RULE=""
 		if [ -n "$PROXY_IPS" ]; then
 			PROXY_DEV_RULE="ip saddr { $PROXY_IPS } meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$DEV_PROXY_PORT meta mark set 0x1 accept"
@@ -148,7 +176,9 @@ apply_rules() {
 			IPV6_TPROXY="meta nfproto ipv6 ip6 saddr != fe80::/10 meta l4proto { tcp, udp } tproxy ip6 to [::1]:$TPROXY_PORT meta mark set 0x1 accept"
 		fi
 
-		nft -f - <<EOF
+		nft -f - <<EOF || return 1
+add table inet keqwrt
+delete table inet keqwrt
 table inet keqwrt {
 	set bypass_v4 {
 		type ipv4_addr
@@ -171,6 +201,8 @@ $DNS_CHAIN
 		ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 $EXTRA_LOCAL6 } return
 		$DIRECT_MAC_RULE
 		$DIRECT_RULE
+		$DNS_RETURN
+		$PROXY_MAC_RULE
 		$PROXY_DEV_RULE
 		$PROXY_DEV_V6_RULE
 		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:$TPROXY_PORT meta mark set 0x1 accept
@@ -184,13 +216,25 @@ $DNS_CHAIN
 	}
 }
 EOF
+		install_policy -4 0.0.0.0/0 || return 1
+		if [ "${IPV6:-0}" = "1" ]; then
+			install_policy -6 ::/0 || return 1
+		else
+			remove_policy -6 ::/0
+		fi
 	else
 		PROXY_DEV_RED=""
+		PROXY_MAC_RED=""
+		if [ -n "${PROXY_MACS:-}" ]; then
+			PROXY_MAC_RED="ether saddr { $PROXY_MACS } $LAN4 meta l4proto tcp redirect to :$DEV_PROXY_PORT"
+		fi
 		if [ -n "$PROXY_IPS" ]; then
 			PROXY_DEV_RED="ip saddr { $PROXY_IPS } meta l4proto tcp redirect to :$DEV_PROXY_PORT"
 		fi
 
-		nft -f - <<EOF
+		nft -f - <<EOF || return 1
+add table inet keqwrt
+delete table inet keqwrt
 table inet keqwrt {
 	set bypass_v4 {
 		type ipv4_addr
@@ -207,6 +251,7 @@ $DNS_CHAIN
 		ip daddr @bypass_v4 return
 		$DIRECT_MAC_RULE
 		$DIRECT_RULE
+		$PROXY_MAC_RED
 		$PROXY_DEV_RED
 		ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } meta l4proto tcp redirect to :$TPROXY_PORT
 	}
@@ -218,6 +263,8 @@ $DNS_CHAIN
 	}
 }
 EOF
+		remove_policy -4 0.0.0.0/0
+		remove_policy -6 ::/0
 	fi
 
 	flush_wan_conntrack
@@ -225,11 +272,17 @@ EOF
 
 case "$1" in
 	start|apply|reload)
-		apply_rules
+		apply_rules || {
+			logger -t keqwrt "could not apply firewall rules or policy routing"
+			exit 1
+		}
 		;;
 	stop)
 		clean_rules
-		restore_hw_offload
+		restore_hw_offload || {
+			logger -t keqwrt "could not restore hardware flow offloading; saved setting retained"
+			exit 1
+		}
 		flush_wan_conntrack
 		;;
 	*)

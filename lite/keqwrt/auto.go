@@ -34,7 +34,7 @@ const (
 	wdHomeMaxMisses    = 5
 )
 
-// HotSwapProxyOutbound replaces the live "proxy" outbound handler in-memory without restarting procd.
+// HotSwapProxyOutbound replaces the live "proxy" outbound handler (and matching "srv_<id>" handler if active) in-memory without restarting procd.
 func HotSwapProxyOutbound(inst *core.Instance, srv *ServerNode, ipv6 bool) error {
 	if inst == nil || srv == nil {
 		return errors.New("hot-swap: empty instance or server")
@@ -43,32 +43,72 @@ func HotSwapProxyOutbound(inst *core.Instance, srv *ServerNode, ipv6 bool) error
 	if !ok || ohm == nil {
 		return errors.New("hot-swap: outbound manager unavailable")
 	}
-	newCfg, err := buildServerOutboundWithStrategy("proxy", srv, ipv6)
-	if err != nil {
-		return err
-	}
-	rawHandler, err := core.CreateObject(inst, newCfg)
-	if err != nil {
-		return err
-	}
-	newHandler, ok := rawHandler.(outbound.Handler)
-	if !ok {
-		return errors.New("hot-swap: invalid handler type")
-	}
-
-	ctx := context.Background()
-	oldHandler := ohm.GetHandler("proxy")
-	_ = ohm.RemoveHandler(ctx, "proxy")
-	if err := ohm.AddHandler(ctx, newHandler); err != nil {
-		if oldHandler != nil {
-			_ = ohm.AddHandler(ctx, oldHandler)
+	swapTag := func(tag string) error {
+		newCfg, err := buildServerOutboundWithStrategy(tag, srv, ipv6)
+		if err != nil {
+			return err
 		}
+		rawHandler, err := core.CreateObject(inst, newCfg)
+		if err != nil {
+			return err
+		}
+		newHandler, ok := rawHandler.(outbound.Handler)
+		if !ok {
+			return errors.New("hot-swap: invalid handler type")
+		}
+		ctx := context.Background()
+		oldHandler := ohm.GetHandler(tag)
+		_ = ohm.RemoveHandler(ctx, tag)
+		if err := ohm.AddHandler(ctx, newHandler); err != nil {
+			if oldHandler != nil {
+				_ = ohm.AddHandler(ctx, oldHandler)
+			}
+			return err
+		}
+		if oldHandler != nil {
+			go func() { _ = oldHandler.Close() }()
+		}
+		return nil
+	}
+	if err := swapTag("proxy"); err != nil {
 		return err
 	}
-	if oldHandler != nil {
-		go func() { _ = oldHandler.Close() }()
+	if srv.ID != "" && ohm.GetHandler("srv_"+srv.ID) != nil {
+		_ = swapTag("srv_" + srv.ID)
 	}
 	return nil
+}
+
+// selectAfterPing may only leave a working fallback for a server that
+// actually answered this batch. BestInSub also has an unprobed/dead fallback
+// for initial startup, which is not appropriate after a failed health check.
+func selectAfterPing(statePath, sockPath string, outcomes map[string]PingOutcome, requireVPN bool) *State {
+	if len(outcomes) == 0 {
+		return nil
+	}
+	st, _, _, err := LoadStateWithRuntime(statePath, sockPath)
+	if err != nil || st.AutoSubID == "" || (requireVPN && !st.VpnOn) {
+		return nil
+	}
+	best := st.BestInSub(st.AutoSubID, st.ServerID, true)
+	if best == nil || best.Dead || best.ID == st.ServerID || !outcomes[best.ID].OK {
+		return nil
+	}
+	updated, err := ModifyState(statePath, func(s *State) error {
+		// A user may have picked a server or edited subscriptions meanwhile.
+		sub := s.SubOfServer(best.ID)
+		if s.AutoSubID != st.AutoSubID || s.ServerID != st.ServerID || sub == nil ||
+			sub.ID != st.AutoSubID || (requireVPN && !s.VpnOn) {
+			return errors.New("auto selection changed")
+		}
+		s.ServerID = best.ID
+		s.AutoHomeID = ""
+		return nil
+	})
+	if err != nil {
+		return nil
+	}
+	return updated
 }
 
 type autoWatchdog struct {
@@ -229,6 +269,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 			if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 				w.recordSwitch(now)
 				w.syncRuntimeConfigFile()
+				w.rt.onActiveServerChanged()
 				go releaseIdleMemory()
 				return
 			}
@@ -269,6 +310,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 				if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 					w.recordSwitch(now)
 					w.syncRuntimeConfigFile()
+					w.rt.onActiveServerChanged()
 					go releaseIdleMemory()
 				}
 			}
@@ -312,6 +354,7 @@ func (w *autoWatchdog) tryReturnHome(now time.Time) {
 		if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
 			w.recordSwitch(now)
 			w.syncRuntimeConfigFile()
+			w.rt.onActiveServerChanged()
 			go releaseIdleMemory()
 		}
 	}
@@ -375,6 +418,7 @@ func runtimeCompileOptions(sockPath, listsDir string) CompileOptions {
 	mode, _ := os.ReadFile(filepath.Join(filepath.Dir(sockPath), "mode"))
 	return CompileOptions{
 		ListsDir:    listsDir,
+		SockPath:    sockPath,
 		UseRedirect: strings.TrimSpace(string(mode)) == "redirect",
 	}
 }

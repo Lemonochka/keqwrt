@@ -57,6 +57,7 @@ jobs:
       - name: Build OpenWrt packages for all architectures
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SKIP_SQFS: '1'
         run: |
           bash openwrt/build-packages.sh arm64 armv7 mipsle mips amd64
 
