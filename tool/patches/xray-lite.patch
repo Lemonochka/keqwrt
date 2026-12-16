@@ -1836,10 +1836,10 @@ index 0000000..d754bd4
 +}
 diff --git a/app/dispatcher/tracker_lite.go b/app/dispatcher/tracker_lite.go
 new file mode 100644
-index 0000000..aa5e135
+index 0000000..f11568c
 --- /dev/null
 +++ b/app/dispatcher/tracker_lite.go
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,169 @@
 +//go:build lite
 +
 +package dispatcher
@@ -1847,6 +1847,7 @@ index 0000000..aa5e135
 +import (
 +	"context"
 +	"strings"
++	"sync"
 +	"sync/atomic"
 +	"time"
 +
@@ -1869,11 +1870,18 @@ index 0000000..aa5e135
 +}
 +
 +var (
++	trackSessionMu      sync.RWMutex
 +	OnTrackSession      func(s *TrackedSession) func()
 +	TotalProxyUpBytes   atomic.Int64
 +	TotalProxyDownBytes atomic.Int64
 +	TotalProxyFailures  atomic.Int64
 +)
++
++func SetOnTrackSession(fn func(s *TrackedSession) func()) {
++	trackSessionMu.Lock()
++	OnTrackSession = fn
++	trackSessionMu.Unlock()
++}
 +
 +func isInternalTraffic(inTag, outTag string) bool {
 +	switch inTag {
@@ -1888,7 +1896,9 @@ index 0000000..aa5e135
 +}
 +
 +func trackDispatch(ctx context.Context, inTag, outTag, ruleTag string, orig, dest net.Destination, link *transport.Link) func() {
++	trackSessionMu.RLock()
 +	hook := OnTrackSession
++	trackSessionMu.RUnlock()
 +	if hook == nil || isInternalTraffic(inTag, outTag) {
 +		return nil
 +	}
@@ -1998,6 +2008,105 @@ index 0000000..aa5e135
 +		return &countedTimeoutReader{countedReader: base, tr: tr}
 +	}
 +	return &base
++}
+diff --git a/app/dispatcher/transparent_route_test.go b/app/dispatcher/transparent_route_test.go
+new file mode 100644
+index 0000000..445c45b
+--- /dev/null
++++ b/app/dispatcher/transparent_route_test.go
+@@ -0,0 +1,93 @@
++package dispatcher
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/app/router"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/geodata"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/dns"
++	"github.com/xtls/xray-core/transport"
++)
++
++type deadRouteDNS struct {
++	dns.Client
++	calls atomic.Int32
++}
++
++func (s *deadRouteDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
++	s.calls.Add(1)
++	return nil, 0, context.DeadlineExceeded
++}
++
++func TestTransparentIPAndSniffedHost(t *testing.T) {
++	d, direct, proxy := newTestDispatcher()
++	defer d.Close()
++	resolver := new(deadRouteDNS)
++	ips, err := geodata.ParseIPRules([]string{"198.51.100.0/24", "2001:db8:1::/48"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	dom, err := geodata.ParseDomainRule("full:private.example.test", geodata.Domain_Full)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rt := new(router.Router)
++	if err := rt.Init(context.Background(), &router.Config{
++		DomainStrategy: router.Config_IpOnDemand,
++		Rule: []*router.RoutingRule{
++			{Domain: []*geodata.DomainRule{dom}, TargetTag: &router.RoutingRule_Tag{Tag: "proxy"}},
++			{Ip: ips, TargetTag: &router.RoutingRule_Tag{Tag: "direct"}},
++			{Networks: []net.Network{net.Network_TCP}, TargetTag: &router.RoutingRule_Tag{Tag: "proxy"}},
++		},
++	}, resolver, d.ohm, d); err != nil {
++		t.Fatal(err)
++	}
++	d.router = rt
++	got := make(chan string, 1)
++	for _, h := range []*fakeOutboundHandler{direct, proxy} {
++		h.fn = func(ctx context.Context, link *transport.Link) {
++			obs := session.OutboundsFromContext(ctx)
++			out := obs[len(obs)-1]
++			if h.tag == "direct" && (out.RouteTarget.Address == nil || out.RouteTarget.Address.String() != "ordinary.example.test") {
++				got <- "lost name"
++				return
++			}
++			got <- h.tag + ":" + out.Target.Address.String()
++		}
++	}
++	for _, tc := range []struct{ ip, host, want string }{
++		{"198.51.100.42", "ordinary.example.test", "direct:198.51.100.42"},
++		{"2001:db8:1::42", "ordinary.example.test", "direct:[2001:db8:1::42]"},
++		{"198.51.100.42", "private.example.test", "proxy:private.example.test"},
++		{"203.0.113.42", "ordinary.example.test", "proxy:ordinary.example.test"},
++	} {
++		ctx := context.WithValue(context.Background(), core.XrayKey(1), new(core.Instance))
++		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "in-tproxy"})
++		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
++			Enabled: true, OverrideDestinationForProtocol: []string{"tls"},
++		}})
++		before := resolver.calls.Load()
++		link, err := d.Dispatch(ctx, net.TCPDestination(net.ParseAddress(tc.ip), 443))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(buildTestTLSClientHello(tc.host))}); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case v := <-got:
++			if v != tc.want || resolver.calls.Load() != before {
++				t.Errorf("%s %s got %s DNS=%d; want %s DNS=0", tc.ip, tc.host, v, resolver.calls.Load()-before, tc.want)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("no route")
++		}
++	}
 +}
 diff --git a/app/dns/cache_controller.go b/app/dns/cache_controller.go
 index f3f6b1b..ed38ef9 100644
@@ -2882,10 +2991,10 @@ index 1bcc333..6d109bb 100644
 +}
 diff --git a/common/geodata/ext_hook_test.go b/common/geodata/ext_hook_test.go
 new file mode 100644
-index 0000000..20a75a4
+index 0000000..8ebaa5a
 --- /dev/null
 +++ b/common/geodata/ext_hook_test.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,155 @@
 +package geodata_test
 +
 +import (
@@ -2901,12 +3010,14 @@ index 0000000..20a75a4
 +)
 +
 +type geoMockProvider struct {
++	lease byte
 +	sites map[string]func(string) bool
 +	ips   map[string]func(netip.Addr) bool
 +}
 +
-+func (m *geoMockProvider) Reset([]byte) {}
-+func (m *geoMockProvider) Ready() bool  { return true }
++func (m *geoMockProvider) GeoLease() *byte { return &m.lease }
++func (m *geoMockProvider) Reset([]byte)    {}
++func (m *geoMockProvider) Ready() bool     { return true }
 +func (m *geoMockProvider) Has(isIP bool, file, code string) bool {
 +	if isIP {
 +		_, ok := m.ips[code]
@@ -3081,7 +3192,7 @@ index 7c41f19..a5f1b9d 100644
  	r, size, err := filesystem.OpenAsset(file)
  	if err != nil {
 diff --git a/common/geodata/ip_matcher.go b/common/geodata/ip_matcher.go
-index 703b649..5349178 100644
+index 703b649..2ed53e5 100644
 --- a/common/geodata/ip_matcher.go
 +++ b/common/geodata/ip_matcher.go
 @@ -11,6 +11,7 @@ import (
@@ -3100,12 +3211,21 @@ index 703b649..5349178 100644
  
  	if len(posCustom) > 0 {
  		ipset, err := f.CreateFromCIDRs(posCustom)
-@@ -992,20 +994,86 @@ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error
+@@ -992,20 +994,101 @@ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error
  		subs = append(subs, &HeuristicIPMatcher{ipset: ipset, reverse: true})
  	}
  
 +	h := ext.Default
 +	geoActive := h != nil && h.Ready()
++	var lease *byte
++	if geoActive {
++		if lc, ok := h.(interface{ GeoLease() *byte }); ok {
++			lease = lc.GeoLease()
++			if lease == nil {
++				return nil, errors.New("geo provider changed before matcher compilation")
++			}
++		}
++	}
 +
  	if len(posGeoip) > 0 {
 -		ipset, err := f.GetOrCreateFromGeoIPRules(posGeoip)
@@ -3129,7 +3249,7 @@ index 703b649..5349178 100644
 +				subs = append(subs, &HeuristicIPMatcher{ipset: ipset, reverse: false})
 +			}
 +			if len(fns) > 0 {
-+				hookSubs = append(hookSubs, &hookIPMatcher{fns: fns, reverse: false})
++				hookSubs = append(hookSubs, &hookIPMatcher{fns: fns, lease: lease, reverse: false})
 +			}
 +		} else {
 +			ipset, err := f.GetOrCreateFromGeoIPRules(posGeoip)
@@ -3170,7 +3290,10 @@ index 703b649..5349178 100644
 +					hm := &HeuristicIPMatcher{ipset: ipset}
 +					fns = append(fns, hm.matchAddr)
 +				}
-+				hookSubs = append(hookSubs, &hookIPMatcher{fns: fns, reverse: true})
++				if lease == nil {
++					return nil, errors.New("negated geoip requires provider lease support")
++				}
++				hookSubs = append(hookSubs, &hookIPMatcher{fns: fns, lease: lease, reverse: true})
 +			}
 +		} else {
 +			ipset, err := f.GetOrCreateFromGeoIPRules(negGeoip)
@@ -3183,6 +3306,9 @@ index 703b649..5349178 100644
 +	}
 +
 +	if len(hookSubs) > 0 {
++		if lease != nil && !liveGeoLease(lease) {
++			return nil, errors.New("geo provider changed during matcher compilation")
++		}
 +		all := make([]IPMatcher, 0, len(subs)+len(hookSubs))
 +		for _, s := range subs {
 +			all = append(all, s)
@@ -3195,16 +3321,28 @@ index 703b649..5349178 100644
  	}
  
  	switch len(subs) {
-@@ -1018,6 +1086,83 @@ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error
+@@ -1018,6 +1101,96 @@ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error
  	}
  }
  
++func liveGeoLease(expected *byte) bool {
++	lc, ok := ext.Default.(interface{ GeoLease() *byte })
++	return ok && expected != nil && lc.GeoLease() == expected
++}
++
 +type hookIPMatcher struct {
++	lease   *byte
 +	fns     []func(netip.Addr) bool
 +	reverse bool
 +}
 +
 +func (m *hookIPMatcher) matchAddr(addr netip.Addr) bool {
++	if h := ext.Default; h == nil || !h.Ready() {
++		return false
++	}
++	if m.lease == nil && m.reverse || m.lease != nil && !liveGeoLease(m.lease) {
++		return false
++	}
 +	addr = addr.Unmap()
 +	if !addr.IsValid() {
 +		return false
@@ -3216,7 +3354,8 @@ index 703b649..5349178 100644
 +			break
 +		}
 +	}
-+	return inSet != m.reverse
++	// Do not complement the false returned by a closure revoked during evaluation.
++	return (m.lease == nil || liveGeoLease(m.lease)) && inSet != m.reverse
 +}
 +
 +func (m *hookIPMatcher) Match(ip net.IP) bool {
@@ -4894,6 +5033,95 @@ index 0000000..de5c054
 +
 +// Shorter SYN timeout prevents dead-IP bursts from piling up thousands of conntrack entries on routers.
 +const systemTCPDialTimeout = 6 * time.Second
+diff --git a/transport/internet/dialer.go b/transport/internet/dialer.go
+index 6d7b905..65836b0 100644
+--- a/transport/internet/dialer.go
++++ b/transport/internet/dialer.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/dice"
+@@ -80,22 +81,32 @@ func DestIpAddress() net.IP {
+ }
+ 
+ var (
+-	dnsClient dns.Client
+-	obm       outbound.Manager
++	dialerMu     sync.RWMutex
++	dialerPinned bool
++	dnsClient    dns.Client
++	obm          outbound.Manager
+ )
+ 
++func currentSystemDialerDeps() (dns.Client, outbound.Manager) {
++	dialerMu.RLock()
++	dc, om := dnsClient, obm
++	dialerMu.RUnlock()
++	return dc, om
++}
++
+ func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+-	if dnsClient == nil {
++	dc, _ := currentSystemDialerDeps()
++	if dc == nil {
+ 		return nil, errors.New("DNS client not initialized")
+ 	}
+ 
+-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
++	ips, _, err := dc.LookupIP(domain, dns.IPOption{
+ 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
+ 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
+ 	})
+ 	{ // Resolve fallback
+ 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
+-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
++			ips, _, err = dc.LookupIP(domain, dns.IPOption{
+ 				IPv4Enable: strategy.FallbackIP4(),
+ 				IPv6Enable: strategy.FallbackIP6(),
+ 			})
+@@ -268,10 +279,11 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
+ 	}
+ 
+ 	if len(sockopt.DialerProxy) > 0 {
+-		if obm == nil {
++		_, curOBM := currentSystemDialerDeps()
++		if curOBM == nil {
+ 			return nil, errors.New("there is no outbound manager for dialerProxy")
+ 		}
+-		h := obm.GetHandler(sockopt.DialerProxy)
++		h := curOBM.GetHandler(sockopt.DialerProxy)
+ 		if h == nil {
+ 			return nil, errors.New("there is no outbound handler for dialerProxy")
+ 		}
+@@ -282,6 +294,24 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
+ }
+ 
+ func InitSystemDialer(dc dns.Client, om outbound.Manager) {
++	dialerMu.Lock()
++	if !dialerPinned {
++		dnsClient = dc
++		obm = om
++	}
++	dialerMu.Unlock()
++}
++
++func PinSystemDialer(dc dns.Client, om outbound.Manager) {
++	dialerMu.Lock()
+ 	dnsClient = dc
+ 	obm = om
++	dialerPinned = dc != nil || om != nil
++	dialerMu.Unlock()
++}
++
++func UnpinSystemDialer() {
++	dialerMu.Lock()
++	dialerPinned = false
++	dialerMu.Unlock()
+ }
 diff --git a/transport/internet/finalmask/noise/lua.go b/transport/internet/finalmask/noise/lua.go
 index 14d76f4..94ed83b 100644
 --- a/transport/internet/finalmask/noise/lua.go
@@ -4964,6 +5192,24 @@ index 56d6d96..9b07826 100644
  package noise
  
  import (
+diff --git a/transport/internet/hysteria/conn.go b/transport/internet/hysteria/conn.go
+index 5e801ee..5eda473 100644
+--- a/transport/internet/hysteria/conn.go
++++ b/transport/internet/hysteria/conn.go
+@@ -191,11 +191,11 @@ func (m *udpSessionManager) clean() {
+ 	defer ticker.Stop()
+ 
+ 	for range ticker.C {
++		m.RLock()
+ 		if m.closed {
++			m.RUnlock()
+ 			return
+ 		}
+-
+-		m.RLock()
+ 		now := time.Now()
+ 		timeoutConn := make([]*InterConn, 0, len(m.m))
+ 		for _, udpConn := range m.m {
 diff --git a/transport/internet/splithttp/browser_client.go b/transport/internet/splithttp/browser_client.go
 index a70447f..5f3ca8e 100644
 --- a/transport/internet/splithttp/browser_client.go
@@ -5004,7 +5250,7 @@ index f881a20..a3bb0cb 100644
  		KeepAlive:       keepAlive,
  		KeepAliveConfig: keepAliveConfig,
 diff --git a/transport/internet/tls/config.go b/transport/internet/tls/config.go
-index 71bd6ce..35db6aa 100644
+index 71bd6ce..9bdc5d7 100644
 --- a/transport/internet/tls/config.go
 +++ b/transport/internet/tls/config.go
 @@ -19,7 +19,6 @@ import (
@@ -5015,7 +5261,31 @@ index 71bd6ce..35db6aa 100644
  )
  
  var globalSessionCache = tls.NewLRUClientSessionCache(128)
-@@ -312,6 +311,9 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
+@@ -73,6 +72,9 @@ func (c *Config) BuildCertificates() []*tls.Certificate {
+ 		}
+ 		index := len(certs) - 1
+ 		setupOcspTicker(entry, func(isReloaded, isOcspstapling bool) {
++			if !isReloaded && !isOcspstapling {
++				return
++			}
+ 			cert := certs[index]
+ 			if isReloaded {
+ 				if newKeyPair := getX509KeyPair(); newKeyPair != nil {
+@@ -95,10 +97,10 @@ func (c *Config) BuildCertificates() []*tls.Certificate {
+ }
+ 
+ func setupOcspTicker(entry *Certificate, callback func(isReloaded, isOcspstapling bool)) {
++	if entry.OneTimeLoading || (entry.CertificatePath == "" && entry.OcspStapling == 0) {
++		return
++	}
+ 	go func() {
+-		if entry.OneTimeLoading {
+-			return
+-		}
+ 		var isOcspstapling bool
+ 		hotReloadCertInterval := uint64(3600)
+ 		if entry.OcspStapling != 0 {
+@@ -312,6 +314,9 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
  	}
  
  	if r.VerifyPeerCertByName != nil { // RAW's Dial() may make it empty but not nil
@@ -5025,7 +5295,7 @@ index 71bd6ce..35db6aa 100644
  		opts := x509.VerifyOptions{
  			Roots:         CAs,
  			CurrentTime:   time.Now(),
-@@ -580,21 +582,8 @@ func verifyChain(certs []*x509.Certificate, pinnedPeerCertSha256 [][]byte) (veri
+@@ -580,21 +585,8 @@ func verifyChain(certs []*x509.Certificate, pinnedPeerCertSha256 [][]byte) (veri
  	return certNotFound, nil
  }
  
@@ -5149,102 +5419,3 @@ index 0000000..764455c
 +	}
 +	return pool
 +})
-diff --git a/app/dispatcher/transparent_route_test.go b/app/dispatcher/transparent_route_test.go
-new file mode 100644
-index 0000000..445c45b
---- /dev/null
-+++ b/app/dispatcher/transparent_route_test.go
-@@ -0,0 +1,93 @@
-+package dispatcher
-+
-+import (
-+	"context"
-+	"sync/atomic"
-+	"testing"
-+	"time"
-+
-+	"github.com/xtls/xray-core/app/router"
-+	"github.com/xtls/xray-core/common/buf"
-+	"github.com/xtls/xray-core/common/geodata"
-+	"github.com/xtls/xray-core/common/net"
-+	"github.com/xtls/xray-core/common/session"
-+	"github.com/xtls/xray-core/core"
-+	"github.com/xtls/xray-core/features/dns"
-+	"github.com/xtls/xray-core/transport"
-+)
-+
-+type deadRouteDNS struct {
-+	dns.Client
-+	calls atomic.Int32
-+}
-+
-+func (s *deadRouteDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
-+	s.calls.Add(1)
-+	return nil, 0, context.DeadlineExceeded
-+}
-+
-+func TestTransparentIPAndSniffedHost(t *testing.T) {
-+	d, direct, proxy := newTestDispatcher()
-+	defer d.Close()
-+	resolver := new(deadRouteDNS)
-+	ips, err := geodata.ParseIPRules([]string{"198.51.100.0/24", "2001:db8:1::/48"})
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	dom, err := geodata.ParseDomainRule("full:private.example.test", geodata.Domain_Full)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	rt := new(router.Router)
-+	if err := rt.Init(context.Background(), &router.Config{
-+		DomainStrategy: router.Config_IpOnDemand,
-+		Rule: []*router.RoutingRule{
-+			{Domain: []*geodata.DomainRule{dom}, TargetTag: &router.RoutingRule_Tag{Tag: "proxy"}},
-+			{Ip: ips, TargetTag: &router.RoutingRule_Tag{Tag: "direct"}},
-+			{Networks: []net.Network{net.Network_TCP}, TargetTag: &router.RoutingRule_Tag{Tag: "proxy"}},
-+		},
-+	}, resolver, d.ohm, d); err != nil {
-+		t.Fatal(err)
-+	}
-+	d.router = rt
-+	got := make(chan string, 1)
-+	for _, h := range []*fakeOutboundHandler{direct, proxy} {
-+		h.fn = func(ctx context.Context, link *transport.Link) {
-+			obs := session.OutboundsFromContext(ctx)
-+			out := obs[len(obs)-1]
-+			if h.tag == "direct" && (out.RouteTarget.Address == nil || out.RouteTarget.Address.String() != "ordinary.example.test") {
-+				got <- "lost name"
-+				return
-+			}
-+			got <- h.tag + ":" + out.Target.Address.String()
-+		}
-+	}
-+	for _, tc := range []struct{ ip, host, want string }{
-+		{"198.51.100.42", "ordinary.example.test", "direct:198.51.100.42"},
-+		{"2001:db8:1::42", "ordinary.example.test", "direct:[2001:db8:1::42]"},
-+		{"198.51.100.42", "private.example.test", "proxy:private.example.test"},
-+		{"203.0.113.42", "ordinary.example.test", "proxy:ordinary.example.test"},
-+	} {
-+		ctx := context.WithValue(context.Background(), core.XrayKey(1), new(core.Instance))
-+		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "in-tproxy"})
-+		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
-+			Enabled: true, OverrideDestinationForProtocol: []string{"tls"},
-+		}})
-+		before := resolver.calls.Load()
-+		link, err := d.Dispatch(ctx, net.TCPDestination(net.ParseAddress(tc.ip), 443))
-+		if err != nil {
-+			t.Fatal(err)
-+		}
-+		if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(buildTestTLSClientHello(tc.host))}); err != nil {
-+			t.Fatal(err)
-+		}
-+		select {
-+		case v := <-got:
-+			if v != tc.want || resolver.calls.Load() != before {
-+				t.Errorf("%s %s got %s DNS=%d; want %s DNS=0", tc.ip, tc.host, v, resolver.calls.Load()-before, tc.want)
-+			}
-+		case <-time.After(2 * time.Second):
-+			t.Fatal("no route")
-+		}
-+	}
-+}

@@ -43,38 +43,75 @@ func HotSwapProxyOutbound(inst *core.Instance, srv *ServerNode, ipv6 bool) error
 	if !ok || ohm == nil {
 		return errors.New("hot-swap: outbound manager unavailable")
 	}
-	swapTag := func(tag string) error {
+	buildHandler := func(tag string) (outbound.Handler, error) {
 		newCfg, err := buildServerOutboundWithStrategy(tag, srv, ipv6)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rawHandler, err := core.CreateObject(inst, newCfg)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		newHandler, ok := rawHandler.(outbound.Handler)
-		if !ok {
-			return errors.New("hot-swap: invalid handler type")
+		if !ok || newHandler == nil {
+			return nil, errors.New("hot-swap: invalid handler type")
 		}
-		ctx := context.Background()
-		oldHandler := ohm.GetHandler(tag)
-		_ = ohm.RemoveHandler(ctx, tag)
-		if err := ohm.AddHandler(ctx, newHandler); err != nil {
-			if oldHandler != nil {
-				_ = ohm.AddHandler(ctx, oldHandler)
+		return newHandler, nil
+	}
+
+	proxyHandler, err := buildHandler("proxy")
+	if err != nil {
+		return err
+	}
+	extraTag := ""
+	var extraHandler outbound.Handler
+	if srv.ID != "" && ohm.GetHandler("srv_"+srv.ID) != nil {
+		extraTag = "srv_" + srv.ID
+		extraHandler, err = buildHandler(extraTag)
+		if err != nil {
+			_ = proxyHandler.Close()
+			return err
+		}
+	}
+
+	ctx := context.Background()
+	oldProxy := ohm.GetHandler("proxy")
+	_ = ohm.RemoveHandler(ctx, "proxy")
+	if err := ohm.AddHandler(ctx, proxyHandler); err != nil {
+		// AddHandler inserts tag before calling Start(), remove before restoring oldProxy
+		_ = ohm.RemoveHandler(ctx, "proxy")
+		_ = proxyHandler.Close()
+		if extraHandler != nil {
+			_ = extraHandler.Close()
+		}
+		if oldProxy != nil {
+			_ = ohm.AddHandler(ctx, oldProxy)
+		}
+		return err
+	}
+
+	if extraHandler != nil {
+		oldExtra := ohm.GetHandler(extraTag)
+		_ = ohm.RemoveHandler(ctx, extraTag)
+		if err := ohm.AddHandler(ctx, extraHandler); err != nil {
+			_ = ohm.RemoveHandler(ctx, extraTag)
+			_ = extraHandler.Close()
+			if oldExtra != nil {
+				_ = ohm.AddHandler(ctx, oldExtra)
+			}
+			_ = ohm.RemoveHandler(ctx, "proxy")
+			_ = proxyHandler.Close()
+			if oldProxy != nil {
+				_ = ohm.AddHandler(ctx, oldProxy)
 			}
 			return err
 		}
-		if oldHandler != nil {
-			go func() { _ = oldHandler.Close() }()
+		if oldExtra != nil {
+			go func() { _ = oldExtra.Close() }()
 		}
-		return nil
 	}
-	if err := swapTag("proxy"); err != nil {
-		return err
-	}
-	if srv.ID != "" && ohm.GetHandler("srv_"+srv.ID) != nil {
-		_ = swapTag("srv_" + srv.ID)
+	if oldProxy != nil {
+		go func() { _ = oldProxy.Close() }()
 	}
 	return nil
 }
@@ -83,6 +120,10 @@ func HotSwapProxyOutbound(inst *core.Instance, srv *ServerNode, ipv6 bool) error
 // actually answered this batch. BestInSub also has an unprobed/dead fallback
 // for initial startup, which is not appropriate after a failed health check.
 func selectAfterPing(statePath, sockPath string, outcomes map[string]PingOutcome, requireVPN bool) *State {
+	return selectAfterPingChecked(statePath, sockPath, outcomes, requireVPN, "", "")
+}
+
+func selectAfterPingChecked(statePath, sockPath string, outcomes map[string]PingOutcome, requireVPN bool, expectedAutoSubID, expectedConnKey string) *State {
 	if len(outcomes) == 0 {
 		return nil
 	}
@@ -90,15 +131,22 @@ func selectAfterPing(statePath, sockPath string, outcomes map[string]PingOutcome
 	if err != nil || st.AutoSubID == "" || (requireVPN && !st.VpnOn) {
 		return nil
 	}
+	if expectedAutoSubID != "" && st.AutoSubID != expectedAutoSubID {
+		return nil
+	}
+	if expectedConnKey != "" && activeConnectionKey(st) != expectedConnKey {
+		return nil
+	}
 	best := st.BestInSub(st.AutoSubID, st.ServerID, true)
 	if best == nil || best.Dead || best.ID == st.ServerID || !outcomes[best.ID].OK {
 		return nil
 	}
+	snapConnKey := activeConnectionKey(st)
 	updated, err := ModifyState(statePath, func(s *State) error {
 		// A user may have picked a server or edited subscriptions meanwhile.
 		sub := s.SubOfServer(best.ID)
-		if s.AutoSubID != st.AutoSubID || s.ServerID != st.ServerID || sub == nil ||
-			sub.ID != st.AutoSubID || (requireVPN && !s.VpnOn) {
+		if s.AutoSubID != st.AutoSubID || s.ServerID != st.ServerID || activeConnectionKey(s) != snapConnKey ||
+			sub == nil || sub.ID != st.AutoSubID || (requireVPN && !s.VpnOn) {
 			return errors.New("auto selection changed")
 		}
 		s.ServerID = best.ID
@@ -227,6 +275,11 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 	if err != nil || !st.VpnOn || st.AutoSubID == "" {
 		return
 	}
+	startAutoSubID := st.AutoSubID
+	startSrvID := st.ServerID
+	startConnKey := activeConnectionKey(st)
+	startEpoch := w.rt.appliedEpoch.Load()
+
 	homeSub := st.FindSub(st.AutoSubID)
 	if homeSub == nil || len(homeSub.Servers) == 0 {
 		return
@@ -250,7 +303,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 			w.netBackoff = 0
 			w.neighborConfirm = 0
 			w.quietUntil = now.Add(wdQuietAfterCheck)
-			w.persistOutcomes(outcomeByID, "", "", false)
+			w.persistOutcomes(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, "", "", false)
 			return
 		}
 	}
@@ -262,17 +315,11 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 		w.neighborConfirm = 0
 		if !w.canSwitch(now) {
 			w.quietUntil = now.Add(wdQuietAfterCheck)
-			w.persistOutcomes(outcomeByID, "", "", false)
+			w.persistOutcomes(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, "", "", false)
 			return
 		}
-		if updatedSrv := w.persistOutcomes(outcomeByID, bestHome.ID, "", true); updatedSrv != nil {
-			if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
-				w.recordSwitch(now)
-				w.syncRuntimeConfigFile()
-				w.rt.onActiveServerChanged()
-				go releaseIdleMemory()
-				return
-			}
+		if w.commitAutoSwitch(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, bestHome.ID, "", true, now) {
+			return
 		}
 		return
 	}
@@ -306,14 +353,7 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 			for k, v := range ctrlMap {
 				outcomeByID[k] = v
 			}
-			if updatedSrv := w.persistOutcomes(outcomeByID, bestCtrl.ID, st.AutoSubID, true); updatedSrv != nil {
-				if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
-					w.recordSwitch(now)
-					w.syncRuntimeConfigFile()
-					w.rt.onActiveServerChanged()
-					go releaseIdleMemory()
-				}
-			}
+			_ = w.commitAutoSwitch(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, bestCtrl.ID, startAutoSubID, true, now)
 			return
 		}
 		w.quietUntil = now.Add(wdQuietAfterSwitch)
@@ -325,15 +365,23 @@ func (w *autoWatchdog) judgeAndSwitch(now time.Time) {
 		w.applyNetBackoff(now)
 		return
 	}
-	w.persistOutcomes(outcomeByID, "", "", false)
+	w.persistOutcomes(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, "", "", false)
 	w.applyNetBackoff(now)
 }
 
 func (w *autoWatchdog) tryReturnHome(now time.Time) {
+	if !w.canSwitch(now) {
+		return
+	}
 	st, _, _, err := LoadStateWithRuntime(w.rt.statePath, w.rt.sockPath)
 	if err != nil || !st.VpnOn || st.AutoSubID == "" {
 		return
 	}
+	startAutoSubID := st.AutoSubID
+	startSrvID := st.ServerID
+	startConnKey := activeConnectionKey(st)
+	startEpoch := w.rt.appliedEpoch.Load()
+
 	homeSub := st.FindSub(st.AutoSubID)
 	if homeSub == nil || len(homeSub.Servers) == 0 {
 		return
@@ -350,14 +398,7 @@ func (w *autoWatchdog) tryReturnHome(now time.Time) {
 		return
 	}
 	w.homeMisses = 0
-	if updatedSrv := w.persistOutcomes(outcomeByID, bestHome.ID, "", true); updatedSrv != nil {
-		if err := HotSwapProxyOutbound(w.rt.instance, updatedSrv, st.routeIPv6()); err == nil {
-			w.recordSwitch(now)
-			w.syncRuntimeConfigFile()
-			w.rt.onActiveServerChanged()
-			go releaseIdleMemory()
-		}
-	}
+	_ = w.commitAutoSwitch(outcomeByID, startAutoSubID, startSrvID, startConnKey, startEpoch, bestHome.ID, "", true, now)
 }
 
 func (w *autoWatchdog) applyNetBackoff(now time.Time) {
@@ -372,7 +413,56 @@ func (w *autoWatchdog) applyNetBackoff(now time.Time) {
 	w.quietUntil = now.Add(w.netBackoff)
 }
 
-func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, switchToID string, autoHomeID string, updateHome bool) *ServerNode {
+func (w *autoWatchdog) commitAutoSwitch(outcomes map[string]PingOutcome, expectedAutoSubID, expectedSrvID, expectedConnKey string, expectedEpoch uint64, switchToID, autoHomeID string, updateHome bool, now time.Time) bool {
+	w.rt.applyMu.Lock()
+	defer w.rt.applyMu.Unlock()
+
+	if w.rt.appliedEpoch.Load() != expectedEpoch {
+		UpdatePingsCache(w.rt.sockPath, nil, outcomes)
+		return false
+	}
+	var prevSrvID, prevHomeID string
+	st := w.persistOutcomesLocked(outcomes, expectedAutoSubID, expectedSrvID, expectedConnKey, switchToID, autoHomeID, updateHome, &prevSrvID, &prevHomeID)
+	if st == nil {
+		return false
+	}
+	if err := w.rt.applyServerSwitchLocked(st); err != nil {
+		_, _ = ModifyState(w.rt.statePath, func(s *State) error {
+			if s.ServerID == switchToID {
+				s.ServerID = prevSrvID
+				if updateHome {
+					s.AutoHomeID = prevHomeID
+				}
+			}
+			return nil
+		})
+		return false
+	}
+	w.recordSwitch(now)
+	w.rt.onActiveServerChanged()
+	w.rt.writePollSnapshot()
+	w.rt.writeOverviewSnapshot()
+	go releaseIdleMemory()
+	return true
+}
+
+func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, expectedAutoSubID, expectedSrvID, expectedConnKey string, expectedEpoch uint64, switchToID string, autoHomeID string, updateHome bool) *ServerNode {
+	w.rt.applyMu.Lock()
+	defer w.rt.applyMu.Unlock()
+	if (switchToID != "" || updateHome) && w.rt.appliedEpoch.Load() != expectedEpoch {
+		UpdatePingsCache(w.rt.sockPath, nil, outcomes)
+		return nil
+	}
+	st := w.persistOutcomesLocked(outcomes, expectedAutoSubID, expectedSrvID, expectedConnKey, switchToID, autoHomeID, updateHome, nil, nil)
+	if st == nil {
+		return nil
+	}
+	w.rt.writePollSnapshot()
+	w.rt.writeOverviewSnapshot()
+	return st.ActiveServer()
+}
+
+func (w *autoWatchdog) persistOutcomesLocked(outcomes map[string]PingOutcome, expectedAutoSubID, expectedSrvID, expectedConnKey string, switchToID string, autoHomeID string, updateHome bool, prevSrvOut, prevHomeOut *string) *State {
 	pc := UpdatePingsCache(w.rt.sockPath, nil, outcomes)
 
 	if switchToID == "" && !updateHome {
@@ -386,12 +476,31 @@ func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, switchTo
 		if info, err := os.Stat(w.rt.statePath); err == nil {
 			w.cachedMtime = info.ModTime()
 		}
-		w.rt.writePollSnapshot()
-		w.rt.writeOverviewSnapshot()
-		return st.ActiveServer()
+		return st
 	}
 
 	st, err := ModifyState(w.rt.statePath, func(s *State) error {
+		if !s.VpnOn || s.AutoSubID == "" {
+			return errors.New("auto mode disabled")
+		}
+		if expectedAutoSubID != "" && s.AutoSubID != expectedAutoSubID {
+			return errors.New("auto subscription changed")
+		}
+		if expectedSrvID != "" && s.ServerID != expectedSrvID {
+			return errors.New("selected server changed")
+		}
+		if expectedConnKey != "" && activeConnectionKey(s) != expectedConnKey {
+			return errors.New("selected server parameters changed")
+		}
+		if switchToID != "" && s.FindServer(switchToID) == nil {
+			return errors.New("candidate server disappeared")
+		}
+		if prevSrvOut != nil {
+			*prevSrvOut = s.ServerID
+		}
+		if prevHomeOut != nil {
+			*prevHomeOut = s.AutoHomeID
+		}
 		if switchToID != "" {
 			s.ServerID = switchToID
 		}
@@ -409,30 +518,18 @@ func (w *autoWatchdog) persistOutcomes(outcomes map[string]PingOutcome, switchTo
 		w.cachedMtime = info.ModTime()
 		w.cachedPingRev = pc.Rev
 	}
-	w.rt.writePollSnapshot()
-	w.rt.writeOverviewSnapshot()
-	return st.ActiveServer()
+	return st
 }
 
 func runtimeCompileOptions(sockPath, listsDir string) CompileOptions {
 	mode, _ := os.ReadFile(filepath.Join(filepath.Dir(sockPath), "mode"))
 	return CompileOptions{
-		ListsDir:    listsDir,
-		SockPath:    sockPath,
-		UseRedirect: strings.TrimSpace(string(mode)) == "redirect",
+		ListsDir:         listsDir,
+		SockPath:         sockPath,
+		UseRedirect:      strings.TrimSpace(string(mode)) == "redirect",
+		PreserveSelected: true,
+		SkipHookConfig:   true,
 	}
-}
-
-func (w *autoWatchdog) syncRuntimeConfigFile() {
-	cfgOut := filepath.Join(filepath.Dir(w.rt.sockPath), "config.pb")
-	if _, err := os.Stat(cfgOut); err != nil {
-		return
-	}
-	st, err := LoadState(w.rt.statePath)
-	if err != nil {
-		return
-	}
-	_ = CompileConfigFile(st, cfgOut, runtimeCompileOptions(w.rt.sockPath, w.rt.listsDir))
 }
 
 func buildWatchdogCandidates(cur *ServerNode, pool []ServerNode, maxOthers int) []ServerNode {

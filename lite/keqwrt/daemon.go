@@ -26,7 +26,11 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	fdns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/protobuf/proto"
 )
 
 type ConnView struct {
@@ -109,13 +113,19 @@ type DaemonRuntime struct {
 	overviewDevices []LANDevice
 	overviewPinging bool
 
-	exitMu       sync.Mutex
-	exitIP       string
-	exitCountry  string
-	exitSrvID    string
-	exitProbing  atomic.Bool
-	namesWakeCh  chan struct{}
-	subRefreshMu sync.Mutex
+	exitMu             sync.Mutex
+	exitIP             string
+	exitCountry        string
+	exitSrvID          string
+	exitProbing        atomic.Bool
+	namesWakeCh        chan struct{}
+	subRefreshMu       sync.Mutex
+	applyMu            sync.Mutex
+	appliedState       *State
+	appliedPlanSig     string
+	appliedNamesActive bool
+	appliedNamesSrvID  string
+	appliedEpoch       atomic.Uint64
 }
 
 var memReclaimRunning atomic.Bool
@@ -164,7 +174,34 @@ func StartDaemonRuntime(inst *core.Instance, sockPath, statePath, listsDir strin
 		namesWakeCh: make(chan struct{}, 1),
 	}
 
-	dispatcher.OnTrackSession = rt.onSession
+	rt.appliedEpoch.Store(1)
+	hookOwnedByDaemon.Store(true)
+	if initSt, _, _, ierr := LoadStateWithRuntime(statePath, sockPath); ierr == nil && initSt != nil {
+		srv := initSt.ActiveServer()
+		if srv == nil {
+			srv = initSt.BestOrFirstServer()
+		}
+		if _, herr := ConfigureRoutingEngineChecked(initSt); herr != nil && initSt.VpnOn {
+			hookOwnedByDaemon.Store(false)
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			_ = os.Remove(filepath.Join(runDir, "daemon.pid"))
+			return nil, herr
+		}
+		rt.appliedState = cloneStateDeep(initSt)
+		rt.appliedPlanSig = computeRoutingPlanSignature(initSt, srv)
+		if srv != nil {
+			rt.appliedNamesSrvID = srv.ID
+			rt.appliedNamesActive = srv.NamesFallback
+		}
+	}
+
+	if inst != nil {
+		dc, _ := inst.GetFeature(fdns.ClientType()).(fdns.Client)
+		om, _ := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		internet.PinSystemDialer(dc, om)
+	}
+	dispatcher.SetOnTrackSession(rt.onSession)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", rt.handleStatus)
@@ -216,7 +253,11 @@ func (rt *DaemonRuntime) Close() {
 	default:
 		close(rt.stopCh)
 	}
-	dispatcher.OnTrackSession = nil
+	hookOwnedByDaemon.Store(false)
+	if rt.instance != nil {
+		internet.UnpinSystemDialer()
+	}
+	dispatcher.SetOnTrackSession(nil)
 	if rt.ln != nil {
 		_ = rt.ln.Close()
 	}
@@ -352,7 +393,10 @@ func (rt *DaemonRuntime) liveStatusSnapshot() LiveStatus {
 	act := len(rt.active)
 	rt.mu.Unlock()
 
-	sm, _ := rt.instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	var sm stats.Manager
+	if rt.instance != nil {
+		sm, _ = rt.instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	}
 	rx, tx := rt.readProxyTotals(sm)
 	exitIP, exitCC := rt.currentExitInfo()
 	return LiveStatus{
@@ -418,10 +462,7 @@ func (rt *DaemonRuntime) writePollSnapshot() {
 		return
 	}
 	out := filepath.Join(filepath.Dir(rt.sockPath), "poll.json")
-	tmp := out + ".tmp"
-	if os.WriteFile(tmp, append(b, '\n'), 0644) == nil {
-		_ = os.Rename(tmp, out)
-	}
+	_ = writeFileAtomic(out, append(b, '\n'), 0644)
 }
 
 func cloneStateWithPings(base *State, pc *PingsCache) *State {
@@ -477,8 +518,7 @@ func (rt *DaemonRuntime) writeOverviewSnapshot() {
 	if err != nil {
 		return
 	}
-	tmp := out + ".tmp"
-	if os.WriteFile(tmp, b, 0600) == nil && os.Rename(tmp, out) == nil {
+	if writeFileAtomic(out, b, 0600) == nil {
 		rt.overviewState = base
 		rt.overviewPings = pc
 		rt.overviewDevices = devs
@@ -501,10 +541,7 @@ func (rt *DaemonRuntime) maybeWriteConnsSnapshot() {
 		return
 	}
 	out := filepath.Join(runDir, "conns.json")
-	tmp := out + ".tmp"
-	if os.WriteFile(tmp, append(b, '\n'), 0644) == nil {
-		_ = os.Rename(tmp, out)
-	}
+	_ = writeFileAtomic(out, append(b, '\n'), 0644)
 }
 
 func (rt *DaemonRuntime) statsLoop(wdCh chan<- wdTick) {
@@ -514,7 +551,10 @@ func (rt *DaemonRuntime) statsLoop(wdCh chan<- wdTick) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 
-	sm, _ := rt.instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	var sm stats.Manager
+	if rt.instance != nil {
+		sm, _ = rt.instance.GetFeature(stats.ManagerType()).(stats.Manager)
+	}
 	overviewPath := filepath.Join(filepath.Dir(rt.sockPath), "overview.json")
 
 	for {
@@ -602,29 +642,183 @@ func (rt *DaemonRuntime) watchdogLoop(wdCh <-chan wdTick) {
 	}
 }
 
-func (rt *DaemonRuntime) syncConfigPB(st *State) {
+func cloneStateDeep(st *State) *State {
+	if st == nil {
+		return nil
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		cp := *st
+		return &cp
+	}
+	var out State
+	if err := json.Unmarshal(b, &out); err != nil {
+		cp := *st
+		return &cp
+	}
+	out.routerIPv6Off = st.routerIPv6Off
+	return &out
+}
+
+func (rt *DaemonRuntime) prepareConfigPB(st *State) (string, []byte, error) {
 	cfgOut := filepath.Join(filepath.Dir(rt.sockPath), "config.pb")
-	if _, err := os.Stat(cfgOut); err == nil {
-		_ = CompileConfigFile(st, cfgOut, runtimeCompileOptions(rt.sockPath, rt.listsDir))
+	if _, err := os.Stat(cfgOut); err != nil {
+		if os.IsNotExist(err) {
+			return "", nil, nil
+		}
+		return "", nil, err
+	}
+	cp := *st
+	cfg, err := BuildCoreConfig(&cp, runtimeCompileOptions(rt.sockPath, rt.listsDir))
+	if err != nil {
+		return "", nil, err
+	}
+	pbBytes, err := proto.Marshal(cfg)
+	if err != nil {
+		return "", nil, err
+	}
+	return cfgOut, pbBytes, nil
+}
+
+func (rt *DaemonRuntime) rollbackLiveLocked() {
+	prev := rt.appliedState
+	if prev == nil {
+		return
+	}
+	_, _ = ConfigureRoutingEngineChecked(prev)
+	if rt.instance != nil {
+		if srv := prev.ActiveServer(); srv != nil {
+			_ = HotSwapProxyOutbound(rt.instance, srv, prev.routeIPv6())
+		}
+		_ = hotReloadRoutingAndDNSInternal(rt.instance, prev, rt.listsDir, "", true)
 	}
 }
 
-func (rt *DaemonRuntime) handleSwitch(w http.ResponseWriter, _ *http.Request) {
-	st, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+func (rt *DaemonRuntime) applyServerSwitchLocked(st *State) error {
+	if st == nil {
+		return errors.New("nil state")
+	}
+	if err := validateProxyDNS(st.DnsProxy); err != nil {
+		return err
 	}
 	srv := st.ActiveServer()
 	if srv == nil {
-		http.Error(w, "no active server", http.StatusBadRequest)
-		return
+		return errors.New("no active server")
 	}
-	if err := HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6()); err != nil {
+	if _, err := buildServerOutboundWithStrategy("proxy", srv, st.routeIPv6()); err != nil {
+		return err
+	}
+	cfgOut, pbBytes, err := rt.prepareConfigPB(st)
+	if err != nil {
+		return err
+	}
+
+	reopened, herr := ConfigureRoutingEngineChecked(st)
+	if herr != nil {
+		rt.rollbackLiveLocked()
+		return herr
+	}
+	if rt.instance != nil {
+		if err := HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6()); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	nextSig := computeRoutingPlanSignature(st, srv)
+	needReload := reopened || (rt.appliedPlanSig != "" && rt.appliedPlanSig != nextSig)
+	if rt.instance != nil && needReload {
+		if err := hotReloadRoutingAndDNSInternal(rt.instance, st, rt.listsDir, "", true); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	if cfgOut != "" {
+		if err := writeFileAtomic(cfgOut, pbBytes, 0600); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	rt.appliedState = cloneStateDeep(st)
+	rt.appliedPlanSig = nextSig
+	rt.appliedNamesSrvID = srv.ID
+	rt.appliedNamesActive = srv.NamesFallback
+	rt.appliedEpoch.Add(1)
+	return nil
+}
+
+func (rt *DaemonRuntime) applyFullReloadLocked(st *State, swapOutbound bool) error {
+	if st == nil {
+		return errors.New("nil state")
+	}
+	if err := validateProxyDNS(st.DnsProxy); err != nil {
+		return err
+	}
+	srv := st.ActiveServer()
+	if srv == nil {
+		srv = st.BestOrFirstServer()
+	}
+	if swapOutbound && srv != nil {
+		if _, err := buildServerOutboundWithStrategy("proxy", srv, st.routeIPv6()); err != nil {
+			return err
+		}
+	}
+	cfgOut, pbBytes, err := rt.prepareConfigPB(st)
+	if err != nil {
+		return err
+	}
+
+	if _, herr := ConfigureRoutingEngineChecked(st); herr != nil {
+		rt.rollbackLiveLocked()
+		return herr
+	}
+	if swapOutbound && rt.instance != nil && srv != nil {
+		if err := HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6()); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	if rt.instance != nil {
+		if err := hotReloadRoutingAndDNSInternal(rt.instance, st, rt.listsDir, "", true); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	if cfgOut != "" {
+		if err := writeFileAtomic(cfgOut, pbBytes, 0600); err != nil {
+			rt.rollbackLiveLocked()
+			return err
+		}
+	}
+	rt.appliedState = cloneStateDeep(st)
+	rt.appliedPlanSig = computeRoutingPlanSignature(st, srv)
+	if srv != nil {
+		rt.appliedNamesSrvID = srv.ID
+		rt.appliedNamesActive = srv.NamesFallback
+	}
+	rt.appliedEpoch.Add(1)
+	return nil
+}
+
+func (rt *DaemonRuntime) handleSwitch(w http.ResponseWriter, _ *http.Request) {
+	rt.applyMu.Lock()
+	st, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath)
+	if err != nil {
+		rt.applyMu.Unlock()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	rt.syncConfigPB(st)
+	if st.ActiveServer() == nil {
+		rt.applyMu.Unlock()
+		http.Error(w, "no active server", http.StatusBadRequest)
+		return
+	}
+	if err := rt.applyServerSwitchLocked(st); err != nil {
+		rt.applyMu.Unlock()
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rt.applyMu.Unlock()
+
 	rt.onActiveServerChanged()
 	rt.writePollSnapshot()
 	rt.writeOverviewSnapshot()
@@ -633,21 +827,20 @@ func (rt *DaemonRuntime) handleSwitch(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (rt *DaemonRuntime) handleReload(w http.ResponseWriter, r *http.Request) {
+	rt.applyMu.Lock()
 	st, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath)
 	if err != nil {
+		rt.applyMu.Unlock()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if r.URL.Query().Get("ipv6Changed") == "1" {
-		if srv := st.ActiveServer(); srv != nil {
-			_ = HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6())
-		}
-	}
-	if err := HotReloadRoutingAndDNSWithSock(rt.instance, st, rt.listsDir, rt.sockPath); err != nil {
+	if err := rt.applyFullReloadLocked(st, r.URL.Query().Get("ipv6Changed") == "1"); err != nil {
+		rt.applyMu.Unlock()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	rt.syncConfigPB(st)
+	rt.applyMu.Unlock()
+
 	rt.devMu.Lock()
 	rt.devMap = nil
 	rt.devMu.Unlock()
@@ -660,7 +853,7 @@ func (rt *DaemonRuntime) handleReload(w http.ResponseWriter, r *http.Request) {
 func (rt *DaemonRuntime) handleCheckDomain(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	st := rt.cachedState()
-	rule, verdict := checkDomainMatch(st, rt.listsDir, q)
+	rule, verdict := checkDomainMatchReadOnly(st, rt.listsDir, q)
 	writeJSON(w, map[string]string{"rule": rule, "verdict": verdict})
 }
 
@@ -689,19 +882,42 @@ func (rt *DaemonRuntime) StartAsyncPing(subID string) {
 			releaseIdleMemory()
 		}()
 
+		var startAutoSub, startConnKey string
+		if initSt, _, _, ierr := LoadStateWithRuntime(rt.statePath, rt.sockPath); ierr == nil && initSt != nil {
+			startAutoSub = initSt.AutoSubID
+			startConnKey = activeConnectionKey(initSt)
+		}
+		startEpoch := rt.appliedEpoch.Load()
+
 		outcomes := RunBatchedPingJob(rt.statePath, rt.sockPath, subID, func() {
 			rt.writePollSnapshot()
 			rt.writeOverviewSnapshot()
 		})
 
-		if updated := selectAfterPing(rt.statePath, rt.sockPath, outcomes, true); updated != nil {
-			if srv := updated.ActiveServer(); srv != nil {
-				if HotSwapProxyOutbound(rt.instance, srv, updated.routeIPv6()) == nil {
-					rt.syncConfigPB(updated)
+		rt.applyMu.Lock()
+		if rt.appliedEpoch.Load() == startEpoch {
+			var prevSrvID string
+			if curSt, err := LoadState(rt.statePath); err == nil && curSt != nil {
+				prevSrvID = curSt.ServerID
+			}
+			if updated := selectAfterPingChecked(rt.statePath, rt.sockPath, outcomes, true, startAutoSub, startConnKey); updated != nil {
+				ApplyPingsCache(updated, rt.sockPath)
+				if rt.applyServerSwitchLocked(updated) == nil {
+					rt.applyMu.Unlock()
 					rt.onActiveServerChanged()
+					return
+				}
+				if prevSrvID != "" {
+					_, _ = ModifyState(rt.statePath, func(s *State) error {
+						if s.ServerID == updated.ServerID {
+							s.ServerID = prevSrvID
+						}
+						return nil
+					})
 				}
 			}
 		}
+		rt.applyMu.Unlock()
 	}()
 }
 
@@ -896,6 +1112,9 @@ func (rt *DaemonRuntime) handleTunnelFetch(w http.ResponseWriter, r *http.Reques
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if rt.instance == nil {
+				return nil, errors.New("core instance unavailable")
+			}
 			dest, derr := xnet.ParseDestination("tcp:" + addr)
 			if derr != nil {
 				return nil, derr
@@ -997,6 +1216,9 @@ func (rt *DaemonRuntime) newProxyHTTPTransport(skipTargetDNS bool) *http.Transpo
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if rt.instance == nil {
+				return nil, errors.New("core instance unavailable")
+			}
 			dest, derr := xnet.ParseDestination("tcp:" + addr)
 			if derr != nil {
 				return nil, derr
@@ -1053,6 +1275,7 @@ func (rt *DaemonRuntime) probeExitIPAsync(force bool) {
 		return
 	}
 	targetSrvID := st.ServerID
+	startEpoch := rt.appliedEpoch.Load()
 	if !force {
 		if ip, _ := rt.currentExitInfo(); ip != "" {
 			return
@@ -1068,7 +1291,7 @@ func (rt *DaemonRuntime) probeExitIPAsync(force bool) {
 			return
 		}
 		cur := rt.cachedState()
-		if cur == nil || cur.ServerID != targetSrvID {
+		if cur == nil || !cur.VpnOn || cur.ServerID != targetSrvID || rt.appliedEpoch.Load() != startEpoch {
 			return
 		}
 		rt.exitMu.Lock()
@@ -1085,13 +1308,15 @@ func (rt *DaemonRuntime) handleExitIP(w http.ResponseWriter, r *http.Request) {
 	if ip == "" || r.URL.Query().Get("force") == "1" {
 		st := rt.cachedState()
 		targetSrvID := ""
-		if st != nil {
+		if st != nil && st.VpnOn {
 			targetSrvID = st.ServerID
 		}
+		startEpoch := rt.appliedEpoch.Load()
 		if targetSrvID != "" && rt.exitProbing.CompareAndSwap(false, true) {
 			gotIP, gotCC := rt.probeExitIPSlow()
 			rt.exitProbing.Store(false)
-			if gotIP != "" {
+			cur := rt.cachedState()
+			if gotIP != "" && cur != nil && cur.VpnOn && cur.ServerID == targetSrvID && rt.appliedEpoch.Load() == startEpoch {
 				rt.exitMu.Lock()
 				rt.exitIP = gotIP
 				rt.exitCountry = gotCC
@@ -1175,7 +1400,25 @@ func (rt *DaemonRuntime) namesMonitorLoop() {
 		st := rt.cachedState()
 		if st != nil && st.VpnOn && st.ServerID != "" {
 			srvID := st.ServerID
-			if !IsServerNamesFallbackActive(rt.sockPath, srvID, time.Now()) {
+			now := time.Now()
+			fbActive := IsServerNamesFallbackActive(rt.sockPath, srvID, now)
+
+			// Re-swap outbound back to normal TargetStrategy once a 24h fallback window expires.
+			rt.applyMu.Lock()
+			expiredOnActive := rt.appliedNamesSrvID == srvID && rt.appliedNamesActive && !fbActive
+			if expiredOnActive {
+				if fullSt, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath); err == nil && fullSt != nil && fullSt.ServerID == srvID {
+					_ = rt.applyServerSwitchLocked(fullSt)
+				}
+			}
+			startEpoch := rt.appliedEpoch.Load()
+			rt.applyMu.Unlock()
+			if expiredOnActive {
+				rt.writeOverviewSnapshot()
+			}
+
+			if !fbActive {
+				startConnKey := activeConnectionKey(st)
 				if rt.probeNamesOnce() == namesBroken {
 					select {
 					case <-rt.stopCh:
@@ -1183,19 +1426,29 @@ func (rt *DaemonRuntime) namesMonitorLoop() {
 					case <-time.After(3 * time.Second):
 					}
 					cur := rt.cachedState()
-					if cur != nil && cur.VpnOn && cur.ServerID == srvID && !IsServerNamesFallbackActive(rt.sockPath, srvID, time.Now()) {
+					if cur != nil && cur.VpnOn && cur.ServerID == srvID && activeConnectionKey(cur) == startConnKey &&
+						rt.appliedEpoch.Load() == startEpoch && !IsServerNamesFallbackActive(rt.sockPath, srvID, time.Now()) {
 						if rt.probeNamesOnce() == namesBroken {
-							until := time.Now().Add(24 * time.Hour).Unix()
-							if SetServerNamesFallback(rt.sockPath, srvID, until) {
-								if fullSt, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath); err == nil {
-									if active := fullSt.ActiveServer(); active != nil {
-										if HotSwapProxyOutbound(rt.instance, active, fullSt.routeIPv6()) == nil {
-											rt.syncConfigPB(fullSt)
-											rt.writeOverviewSnapshot()
-											go rt.probeExitIPAsync(true)
+							rt.applyMu.Lock()
+							applied := false
+							if rt.appliedEpoch.Load() == startEpoch {
+								if fullSt, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath); err == nil &&
+									fullSt != nil && fullSt.VpnOn && fullSt.ServerID == srvID && activeConnectionKey(fullSt) == startConnKey {
+									until := time.Now().Add(24 * time.Hour).Unix()
+									if SetServerNamesFallback(rt.sockPath, srvID, until) {
+										ApplyPingsCache(fullSt, rt.sockPath)
+										if rt.applyServerSwitchLocked(fullSt) == nil {
+											applied = true
+										} else {
+											_ = SetServerNamesFallback(rt.sockPath, srvID, 0)
 										}
 									}
 								}
+							}
+							rt.applyMu.Unlock()
+							if applied {
+								rt.writeOverviewSnapshot()
+								go rt.probeExitIPAsync(true)
 							}
 						}
 					}
@@ -1234,20 +1487,24 @@ func (rt *DaemonRuntime) refreshDueSubscriptions() int {
 	if updatedCount == 0 {
 		return 0
 	}
+	rt.applyMu.Lock()
 	st, _, _, err := LoadStateWithRuntime(rt.statePath, rt.sockPath)
+	appliedOK := true
 	if err == nil && st != nil && st.VpnOn {
-		if srvChanged {
-			if srv := st.ActiveServer(); srv != nil {
-				if HotSwapProxyOutbound(rt.instance, srv, st.routeIPv6()) == nil {
-					rt.onActiveServerChanged()
-				}
-			}
+		if rerr := rt.applyFullReloadLocked(st, srvChanged); rerr != nil {
+			appliedOK = false
 		}
-		_ = HotReloadRoutingAndDNSWithSock(rt.instance, st, rt.listsDir, rt.sockPath)
-		rt.syncConfigPB(st)
+	}
+	rt.applyMu.Unlock()
+
+	if appliedOK && srvChanged {
+		rt.onActiveServerChanged()
 	}
 	rt.writePollSnapshot()
 	rt.writeOverviewSnapshot()
+	if !appliedOK {
+		return 0
+	}
 	if autoRefreshedSub != "" {
 		rt.StartAsyncPing(autoRefreshedSub)
 	} else {

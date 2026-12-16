@@ -84,7 +84,9 @@ func RunCLI(args []string) int {
 		}
 		if st.ServerID != prevSrv {
 			_, _ = ModifyState(*stateFile, func(s *State) error {
-				s.ServerID = st.ServerID
+				if s.ServerID == prevSrv && s.FindServer(st.ServerID) != nil {
+					s.ServerID = st.ServerID
+				}
 				return nil
 			})
 		}
@@ -365,8 +367,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			return
 		}
 		if srvChanged {
-			if RequestDaemonSwitch(sockPath) {
-				_ = RequestDaemonReload(sockPath, false)
+			if RequestDaemonSwitch(sockPath) && RequestDaemonReload(sockPath, false) {
 				reloadFirewallOnly(true)
 				return
 			}
@@ -1367,7 +1368,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		var vpnOn, srvChanged, hasServers bool
 		_, err = ModifyState(statePath, func(st *State) error {
 			ApplyPingsCache(st, sockPath)
-			prevSrv := st.ServerID
+			prevConn := activeConnectionKey(st)
 			var ierr error
 			summary, ierr = ApplyBackupImport(st, rawBytes, mode, statePath, sockPath)
 			if ierr != nil {
@@ -1375,7 +1376,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			}
 			hasServers = len(st.AllServers()) > 0
 			vpnOn = st.VpnOn
-			srvChanged = st.ServerID != prevSrv
+			srvChanged = activeConnectionKey(st) != prevConn
 			return nil
 		})
 		if err != nil {

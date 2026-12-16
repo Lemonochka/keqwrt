@@ -302,23 +302,47 @@ func LoadState(path string) (*State, error) {
 	return st, nil
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	_ = f.Chmod(perm)
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func SaveState(path string, st *State) error {
 	if path == "" {
 		path = DefaultStatePath
 	}
 	st.normalize()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, b, 0600)
 }
 
 func ModifyState(path string, fn func(*State) error) (*State, error) {
@@ -407,12 +431,8 @@ func UpdatePingsCache(sockPath string, pinging *bool, outcomes map[string]PingOu
 	}
 	if changed {
 		pc.Rev++
-		_ = os.MkdirAll(filepath.Dir(p), 0755)
 		if b, err := json.Marshal(pc); err == nil {
-			tmp := p + ".tmp"
-			if os.WriteFile(tmp, b, 0600) == nil {
-				_ = os.Rename(tmp, p)
-			}
+			_ = writeFileAtomic(p, b, 0600)
 		}
 		_ = os.Remove(filepath.Join(filepath.Dir(p), "overview.json"))
 	}
@@ -435,12 +455,8 @@ func SetServerNamesFallback(sockPath, serverID string, untilUnix int64) bool {
 	cur.NamesFallbackUntil = untilUnix
 	pc.Nodes[serverID] = cur
 	pc.Rev++
-	_ = os.MkdirAll(filepath.Dir(p), 0755)
 	if b, err := json.Marshal(pc); err == nil {
-		tmp := p + ".tmp"
-		if os.WriteFile(tmp, b, 0600) == nil {
-			_ = os.Rename(tmp, p)
-		}
+		_ = writeFileAtomic(p, b, 0600)
 	}
 	return true
 }

@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -57,13 +57,20 @@ import (
 )
 
 type CompileOptions struct {
-	ListsDir    string
-	SockPath    string
-	UseRedirect bool // fallback when kmod-nft-tproxy is unavailable
+	ListsDir         string
+	SockPath         string
+	UseRedirect      bool // fallback when kmod-nft-tproxy is unavailable
+	PreserveSelected bool
+	SkipHookConfig   bool
 }
 
 func CompileConfigFile(st *State, outPath string, opt CompileOptions) error {
-	cfg, err := BuildCoreConfig(st, opt)
+	target := st
+	if opt.PreserveSelected && st != nil {
+		cp := *st
+		target = &cp
+	}
+	cfg, err := BuildCoreConfig(target, opt)
 	if err != nil {
 		return err
 	}
@@ -71,14 +78,7 @@ func CompileConfigFile(st *State, outPath string, opt CompileOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
-		return err
-	}
-	tmp := outPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, outPath)
+	return writeFileAtomic(outPath, b, 0600)
 }
 
 func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
@@ -91,14 +91,14 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 	}
 
 	srv := st.ActiveServer()
-	if srv == nil || srv.Dead {
+	if srv == nil || (!opt.PreserveSelected && srv.Dead) {
 		if st.AutoSubID != "" && st.AutoHomeID == "" {
 			if best := st.BestInSub(st.AutoSubID, st.ServerID, true); best != nil {
 				srv = best
 				st.ServerID = best.ID
 			}
 		}
-		if srv == nil || srv.Dead {
+		if srv == nil || (!opt.PreserveSelected && srv.Dead) {
 			if best := st.BestOrFirstServer(); best != nil {
 				srv = best
 				st.ServerID = best.ID
@@ -109,8 +109,11 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 		return nil, errors.New("нет ни одного сервера: добавьте подписку или ссылку")
 	}
 
-	// Configure the provider for the server selected after failover.
-	ConfigureRoutingEngine(st)
+	if !opt.SkipHookConfig {
+		if _, err := ConfigureRoutingEngineChecked(st); err != nil {
+			return nil, err
+		}
+	}
 	listsDir := EffectiveListsDir(opt.ListsDir)
 	if err := EnsureListsDir(listsDir); err != nil {
 		return nil, err
@@ -130,7 +133,7 @@ func BuildCoreConfig(st *State, opt CompileOptions) (*core.Config, error) {
 		tag := "srv_" + extraSrv.ID
 		outCfg, berr := buildServerOutboundWithStrategy(tag, extraSrv, st.routeIPv6())
 		if berr != nil {
-			continue
+			return nil, fmt.Errorf("extra outbound %s: %w", tag, berr)
 		}
 		extraOuts = append(extraOuts, outCfg)
 		validExtraTags[tag] = true
@@ -393,12 +396,64 @@ func buildDNSOutbound(tag string, blockDomains []*geodata.DomainRule, rawDirectD
 	}
 }
 
+func computeRoutingPlanSignature(st *State, srv *ServerNode) string {
+	if st == nil {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "flags=%04x;v6=%t;v6off=%t;final=%s;dp=%s;dd=%s;hj=%t;",
+		computeRoutingEngineFlags(st), st.routeIPv6(), st.routerIPv6Off,
+		st.FinalOut, strings.TrimSpace(st.DnsProxy), strings.TrimSpace(st.DnsDirect), st.HijackDns)
+
+	addrs := collectServerAddresses(st, srv)
+	normAddrs := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if n := normalizeHookServerHost(a); n != "" {
+			normAddrs = append(normAddrs, n)
+		}
+	}
+	sort.Strings(normAddrs)
+	sb.WriteString("addrs=")
+	sb.WriteString(strings.Join(normAddrs, ","))
+	sb.WriteByte(';')
+
+	sb.WriteString("extras=")
+	for _, ex := range collectExtraOutboundServers(st) {
+		fmt.Fprintf(&sb, "%s:%s:%t,", ex.ID, sameServerKey(ex), ex.NamesFallback)
+	}
+	sb.WriteByte(';')
+
+	sb.WriteString("devs=")
+	for _, dev := range DiscoverLANDevices(st) {
+		if dev.Mode == "server" && dev.ServerID != "" && dev.IP != "" {
+			fmt.Fprintf(&sb, "%s->%s(%s),", dev.IP, dev.ServerID, dev.Name)
+		}
+	}
+	sb.WriteByte(';')
+
+	sb.WriteString("routes=")
+	for _, r := range st.Routes {
+		var devIPs []string
+		if len(r.Devices) > 0 {
+			devIPs = ResolveDeviceTargetIPs(st, r.Devices)
+		}
+		fmt.Fprintf(&sb, "[%s|%s|%s|%s|%s|%s|%s|%t|%t|%s|%s|%s]",
+			r.ID, r.Kind, r.PresetID, r.Name, r.Target, r.Out, r.ServerID,
+			r.On, r.AllTraffic, r.Network, strings.TrimSpace(r.Ports), strings.Join(devIPs, ","))
+	}
+	return sb.String()
+}
+
 // HotReloadRoutingAndDNS updates DNS rules, ad-blocking DNS outbound, secondary server outbounds, and router rules in-place without restarting Xray.
 func HotReloadRoutingAndDNS(inst *core.Instance, st *State, listsDir string) error {
 	return HotReloadRoutingAndDNSWithSock(inst, st, listsDir, "")
 }
 
 func HotReloadRoutingAndDNSWithSock(inst *core.Instance, st *State, listsDir, sockPath string) error {
+	return hotReloadRoutingAndDNSInternal(inst, st, listsDir, sockPath, false)
+}
+
+func hotReloadRoutingAndDNSInternal(inst *core.Instance, st *State, listsDir, sockPath string, skipHook bool) error {
 	if inst == nil || st == nil {
 		return errors.New("hot-reload: nil instance or state")
 	}
@@ -409,7 +464,11 @@ func HotReloadRoutingAndDNSWithSock(inst *core.Instance, st *State, listsDir, so
 	if sockPath != "" {
 		ApplyPingsCache(st, sockPath)
 	}
-	ConfigureRoutingEngine(st)
+	if !skipHook {
+		if _, err := ConfigureRoutingEngineChecked(st); err != nil {
+			return err
+		}
+	}
 	listsDir = EffectiveListsDir(listsDir)
 	if err := EnsureListsDir(listsDir); err != nil {
 		return err
@@ -421,61 +480,155 @@ func HotReloadRoutingAndDNSWithSock(inst *core.Instance, st *State, listsDir, so
 		srv = st.BestOrFirstServer()
 	}
 
+	ohm, _ := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	createHandler := func(cfg *core.OutboundHandlerConfig) (outbound.Handler, error) {
+		raw, err := core.CreateObject(inst, cfg)
+		if err != nil {
+			return nil, err
+		}
+		h, ok := raw.(outbound.Handler)
+		if !ok || h == nil {
+			return nil, errors.New("hot-reload: invalid outbound handler object")
+		}
+		return h, nil
+	}
+
 	validExtraTags := map[string]bool{}
-	extraCfgs := map[string]*core.OutboundHandlerConfig{}
+	extraHandlers := map[string]outbound.Handler{}
+	closeExtraHandlers := func() {
+		for _, eh := range extraHandlers {
+			_ = eh.Close()
+		}
+	}
 	for _, extraSrv := range collectExtraOutboundServers(st) {
 		tag := "srv_" + extraSrv.ID
-		if outCfg, berr := buildServerOutboundWithStrategy(tag, extraSrv, st.routeIPv6()); berr == nil {
-			extraCfgs[tag] = outCfg
-			validExtraTags[tag] = true
+		outCfg, berr := buildServerOutboundWithStrategy(tag, extraSrv, st.routeIPv6())
+		if berr != nil {
+			closeExtraHandlers()
+			return fmt.Errorf("hot-reload: build %s: %w", tag, berr)
 		}
+		if ohm != nil {
+			h, herr := createHandler(outCfg)
+			if herr != nil {
+				closeExtraHandlers()
+				return fmt.Errorf("hot-reload: create %s: %w", tag, herr)
+			}
+			extraHandlers[tag] = h
+		}
+		validExtraTags[tag] = true
 	}
 
 	dnsApp, blockDomainRules := buildDNSAndRoutingInputs(st, srv, listsDir)
 	dnsOutCfg := buildDNSOutbound("dns-out", blockDomainRules, st.DnsDirect, dnsApp)
+	directCfg := buildDirectOutbound("direct", st.routeIPv6())
 	routerCfg := buildRouterConfigWithExtras(st, srv, listsDir, validExtraTags)
 
-	if dc, ok := inst.GetFeature(fdns.ClientType()).(*appdns.DNS); ok && dc != nil {
-		if err := dc.Reload(dnsApp); err != nil {
-			return err
+	var dnsOutHandler, directHandler outbound.Handler
+	if ohm != nil {
+		var err error
+		dnsOutHandler, err = createHandler(dnsOutCfg)
+		if err != nil {
+			closeExtraHandlers()
+			return fmt.Errorf("hot-reload: build dns-out: %w", err)
+		}
+		directHandler, err = createHandler(directCfg)
+		if err != nil {
+			_ = dnsOutHandler.Close()
+			closeExtraHandlers()
+			return fmt.Errorf("hot-reload: build direct: %w", err)
 		}
 	}
 
 	ctx := context.Background()
-	if ohm, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && ohm != nil {
-		replaceOutbound := func(tag string, cfg *core.OutboundHandlerConfig) bool {
-			raw, err := core.CreateObject(inst, cfg)
-			if err != nil {
-				return false
+	var retired []outbound.Handler
+	type rollbackEntry struct {
+		tag string
+		old outbound.Handler
+		cur outbound.Handler
+	}
+	var swapped []rollbackEntry
+	rollbackSwapped := func() {
+		if ohm == nil {
+			return
+		}
+		for i := len(swapped) - 1; i >= 0; i-- {
+			sw := swapped[i]
+			_ = ohm.RemoveHandler(ctx, sw.tag)
+			if sw.cur != nil {
+				_ = sw.cur.Close()
 			}
-			h, ok := raw.(outbound.Handler)
-			if !ok {
-				return false
+			if sw.old != nil {
+				_ = ohm.AddHandler(ctx, sw.old)
 			}
+		}
+	}
+
+	if ohm != nil {
+		installPrepared := func(tag string, h outbound.Handler) error {
 			old := ohm.GetHandler(tag)
 			_ = ohm.RemoveHandler(ctx, tag)
 			if err := ohm.AddHandler(ctx, h); err != nil {
+				_ = ohm.RemoveHandler(ctx, tag)
+				_ = h.Close()
 				if old != nil {
 					_ = ohm.AddHandler(ctx, old)
 				}
-				return false
+				return err
 			}
+			swapped = append(swapped, rollbackEntry{tag: tag, old: old, cur: h})
 			if old != nil {
-				go func() { _ = old.Close() }()
+				retired = append(retired, old)
 			}
-			return true
+			return nil
 		}
-		if !replaceOutbound("dns-out", dnsOutCfg) {
-			return errors.New("hot-reload: failed to replace dns-out")
+
+		if err := installPrepared("dns-out", dnsOutHandler); err != nil {
+			_ = directHandler.Close()
+			closeExtraHandlers()
+			return fmt.Errorf("hot-reload: replace dns-out: %w", err)
 		}
-		if !replaceOutbound("direct", buildDirectOutbound("direct", st.routeIPv6())) {
-			return errors.New("hot-reload: failed to replace direct")
+		if err := installPrepared("direct", directHandler); err != nil {
+			closeExtraHandlers()
+			rollbackSwapped()
+			return fmt.Errorf("hot-reload: replace direct: %w", err)
 		}
-		for tag, cfg := range extraCfgs {
-			if !replaceOutbound(tag, cfg) {
-				delete(validExtraTags, tag)
+		for tag, eh := range extraHandlers {
+			if err := installPrepared(tag, eh); err != nil {
+				for remTag, remH := range extraHandlers {
+					if remTag != tag {
+						already := false
+						for _, sw := range swapped {
+							if sw.tag == remTag {
+								already = true
+								break
+							}
+						}
+						if !already {
+							_ = remH.Close()
+						}
+					}
+				}
+				rollbackSwapped()
+				return fmt.Errorf("hot-reload: replace %s: %w", tag, err)
 			}
 		}
+	}
+
+	if rt, ok := inst.GetFeature(routing.RouterType()).(*approuter.Router); ok && rt != nil {
+		if err := rt.ReloadRules(routerCfg, false); err != nil {
+			rollbackSwapped()
+			return err
+		}
+	}
+
+	if dc, ok := inst.GetFeature(fdns.ClientType()).(*appdns.DNS); ok && dc != nil {
+		if err := dc.Reload(dnsApp); err != nil {
+			rollbackSwapped()
+			return err
+		}
+	}
+
+	if ohm != nil {
 		for _, h := range ohm.ListHandlers(ctx) {
 			if h == nil {
 				continue
@@ -483,16 +636,13 @@ func HotReloadRoutingAndDNSWithSock(inst *core.Instance, st *State, listsDir, so
 			t := h.Tag()
 			if strings.HasPrefix(t, "srv_") && !validExtraTags[t] {
 				_ = ohm.RemoveHandler(ctx, t)
-				old := h
-				go func() { _ = old.Close() }()
+				retired = append(retired, h)
 			}
 		}
 	}
-
-	if rt, ok := inst.GetFeature(routing.RouterType()).(*approuter.Router); ok && rt != nil {
-		if err := rt.ReloadRules(routerCfg, false); err != nil {
-			return err
-		}
+	for _, old := range retired {
+		h := old
+		go func() { _ = h.Close() }()
 	}
 	return nil
 }
@@ -1064,12 +1214,12 @@ func collectServerAddresses(st *State, active *ServerNode) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(addr string) {
-		addr = strings.TrimSpace(addr)
+		addr = strings.TrimSuffix(strings.TrimSpace(addr), ".")
 		if addr == "" {
 			return
 		}
-		key := strings.ToLower(addr)
-		if !seen[key] {
+		key := normalizeHookServerHost(addr)
+		if key != "" && !seen[key] {
 			seen[key] = true
 			out = append(out, addr)
 		}

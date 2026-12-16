@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/geodata"
@@ -38,11 +39,18 @@ var BuildRuntimeHookConfig func(flags uint16, serverHost string) []byte
 var ActivateRuntimeHook func(flags uint16, serverHost string) bool
 
 var (
-	hookCfgMu     sync.Mutex
-	hookCfgOpen   bool
-	hookLastFlags uint16
-	hookLastHost  string
+	hookCfgMu         sync.Mutex
+	hookCfgOpen       bool
+	hookLastFlags     uint16
+	hookLastHost      string
+	hookLastLease     *byte
+	hookCacheGen      atomic.Uint64
+	hookOwnedByDaemon atomic.Bool
 )
+
+func init() {
+	hookCacheGen.Store(1)
+}
 
 func computeRoutingEngineFlags(st *State) uint16 {
 	flags := uint16(0x0001)
@@ -79,6 +87,15 @@ func computeRoutingEngineFlags(st *State) uint16 {
 	return flags
 }
 
+func normalizeHookServerHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "[] \t\r\n")
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip.Unmap().String()
+	}
+	return strings.ToLower(strings.Trim(s, "."))
+}
+
 func activeServerHostForHook(st *State) (string, bool) {
 	if st != nil {
 		srv := st.ActiveServer()
@@ -86,7 +103,7 @@ func activeServerHostForHook(st *State) (string, bool) {
 			srv = st.BestOrFirstServer()
 		}
 		if srv != nil {
-			if addr := strings.TrimSpace(srv.Address); addr != "" {
+			if addr := normalizeHookServerHost(srv.Address); addr != "" {
 				return addr, true
 			}
 		}
@@ -94,51 +111,86 @@ func activeServerHostForHook(st *State) (string, bool) {
 	return "127.0.0.1", false
 }
 
+func hasRoutingEngineCapability() bool {
+	h := ext.Default
+	return h != nil && (h.Ready() || ActivateRuntimeHook != nil || BuildRuntimeHookConfig != nil)
+}
+
 func ConfigureRoutingEngine(st *State) {
+	_, _ = ConfigureRoutingEngineChecked(st)
+}
+
+func ConfigureRoutingEngineChecked(st *State) (reopened bool, err error) {
 	if fn := OnConfigureRouting; fn != nil {
 		fn(st)
 	}
 	h := ext.Default
 	if h == nil || (ActivateRuntimeHook == nil && BuildRuntimeHookConfig == nil) {
-		return
+		return false, nil
 	}
 	flags := computeRoutingEngineFlags(st)
-	srvHost, hasRealSrv := activeServerHostForHook(st)
+	srvHost, _ := activeServerHostForHook(st)
 
 	hookCfgMu.Lock()
-	if hookCfgOpen && hookLastFlags == flags && (!hasRealSrv || hookLastHost == srvHost) && h.Ready() {
+	lease := func() *byte {
+		if l, ok := h.(interface{ GeoLease() *byte }); ok {
+			return l.GeoLease()
+		}
+		return nil
+	}
+	readyBefore := h.Ready() && hookLastLease == lease()
+	if hookCfgOpen && readyBefore && hookLastFlags == flags && hookLastHost == srvHost {
 		hookCfgMu.Unlock()
-		return
+		return false, nil
 	}
 	if ActivateRuntimeHook != nil {
 		if !ActivateRuntimeHook(flags, srvHost) {
+			hookCfgOpen = h.Ready()
+			if !hookCfgOpen {
+				hookLastFlags = 0
+				hookLastHost = ""
+			}
+			hookCacheGen.Add(1)
 			hookCfgMu.Unlock()
-			return
+			return false, fmt.Errorf("routing provider activation failed for %s", srvHost)
 		}
 	} else {
 		raw := BuildRuntimeHookConfig(flags, srvHost)
 		if len(raw) == 0 {
 			hookCfgMu.Unlock()
-			return
+			return false, fmt.Errorf("empty routing provider config for %s", srvHost)
 		}
 		h.Reset(raw)
 		clear(raw)
 	}
-	wasOpen := hookCfgOpen
+	wasOpen := hookCfgOpen && readyBefore
 	hookCfgOpen = h.Ready()
-	hookLastFlags = flags
-	if hookCfgOpen && hasRealSrv {
+	if hookCfgOpen {
+		hookLastFlags = flags
 		hookLastHost = srvHost
+	} else {
+		hookLastFlags = 0
+		hookLastHost = ""
 	}
-	invalidate := wasOpen && hookCfgOpen
+	readyAfter := hookCfgOpen
+	nextLease := lease()
+	genChanged := !wasOpen || !readyAfter || ActivateRuntimeHook == nil || nextLease != hookLastLease
+	hookLastLease = nextLease
+	if genChanged {
+		hookCacheGen.Add(1)
+	}
 	hookCfgMu.Unlock()
 
-	if invalidate {
+	if !readyAfter {
+		return false, fmt.Errorf("routing provider not ready after configuring %s", srvHost)
+	}
+	if genChanged {
 		matcherCacheMu.Lock()
 		domMatcherMap = map[string]geodata.DomainMatcher{}
 		ipMatcherMap = map[string]geodata.IPMatcher{}
 		matcherCacheMu.Unlock()
 	}
+	return genChanged, nil
 }
 
 func ensureRoutingEngineOpen() bool {
@@ -149,6 +201,9 @@ func ensureRoutingEngineOpen() bool {
 	if h.Ready() {
 		return true
 	}
+	if hookOwnedByDaemon.Load() {
+		return false
+	}
 	if ActivateRuntimeHook != nil || BuildRuntimeHookConfig != nil {
 		ConfigureRoutingEngine(nil)
 	}
@@ -156,10 +211,13 @@ func ensureRoutingEngineOpen() bool {
 }
 
 func ResetRoutingEngineCacheForTest() {
+	hookOwnedByDaemon.Store(false)
 	hookCfgMu.Lock()
 	hookCfgOpen = false
 	hookLastFlags = 0
 	hookLastHost = ""
+	hookLastLease = nil
+	hookCacheGen.Add(1)
 	hookCfgMu.Unlock()
 	matcherCacheMu.Lock()
 	domMatcherMap = map[string]geodata.DomainMatcher{}
@@ -726,11 +784,7 @@ func writeGeoSiteMap(path string, entries map[string][]string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, data, 0644)
 }
 
 func stringToGeoDomain(r string) *geodata.Domain {
@@ -790,15 +844,11 @@ func writeGeoIPMap(path string, entries map[string][]string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, data, 0644)
 }
 
 func PresetTokens(presetID string) []string {
-	geoHook := ensureRoutingEngineOpen()
+	geoHook := hasRoutingEngineCapability()
 	switch strings.ToLower(strings.TrimSpace(presetID)) {
 	case "ads":
 		if geoHook {
@@ -1033,19 +1083,29 @@ func CheckDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 		return "", ""
 	}
 	st.normalize()
-	return checkDomainMatch(st, listsDir, query)
+	return checkDomainMatchInternal(st, listsDir, query, false)
 }
 
 func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict string) {
+	return checkDomainMatchInternal(st, listsDir, query, false)
+}
+
+func checkDomainMatchReadOnly(st *State, listsDir, query string) (matchedRule, verdict string) {
+	return checkDomainMatchInternal(st, listsDir, query, true)
+}
+
+func checkDomainMatchInternal(st *State, listsDir, query string, readOnly bool) (matchedRule, verdict string) {
 	query = strings.ToLower(strings.TrimSpace(query))
 	if query == "" || st == nil {
 		return "", ""
 	}
-	ConfigureRoutingEngine(st)
-	if !ensureRoutingEngineOpen() {
-		listsDir = EffectiveListsDir(listsDir)
-		_ = EnsureListsDir(listsDir)
-		os.Setenv("xray.location.asset", listsDir)
+	if !readOnly {
+		ConfigureRoutingEngine(st)
+		if !ensureRoutingEngineOpen() {
+			listsDir = EffectiveListsDir(listsDir)
+			_ = EnsureListsDir(listsDir)
+			os.Setenv("xray.location.asset", listsDir)
+		}
 	}
 
 	isIP := false
@@ -1056,7 +1116,13 @@ func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 	}
 
 	for _, rt := range st.Routes {
-		if !rt.On || rt.AllTraffic || rt.IsScoped() {
+		if !rt.On || rt.IsScoped() {
+			continue
+		}
+		if rt.AllTraffic {
+			if strings.TrimSpace(rt.Ports) == "" && rt.Network == "" {
+				return rt.DisplayTitle(), st.RouteVerdictLabel(rt)
+			}
 			continue
 		}
 		tokens := rt.EffectiveTokens()
@@ -1087,11 +1153,14 @@ func checkDomainMatch(st *State, listsDir, query string) (matchedRule, verdict s
 
 // InspectMatchingLists checks which micro-lists match a connection's domain and IP for details modal.
 func InspectMatchingLists(listsDir, domain, dstIP string) string {
-	geoHook := ensureRoutingEngineOpen()
-	if !geoHook {
-		listsDir = EffectiveListsDir(listsDir)
-		_ = EnsureListsDir(listsDir)
-		os.Setenv("xray.location.asset", listsDir)
+	geoHook := ext.Default != nil && ext.Default.Ready()
+	if !geoHook && !hookOwnedByDaemon.Load() {
+		geoHook = ensureRoutingEngineOpen()
+		if !geoHook {
+			listsDir = EffectiveListsDir(listsDir)
+			_ = EnsureListsDir(listsDir)
+			os.Setenv("xray.location.asset", listsDir)
+		}
 	}
 
 	var hits []string
@@ -1154,9 +1223,10 @@ var (
 	ipMatcherMap   = map[string]geodata.IPMatcher{}
 )
 
-func exprAssetStamp(expr string) string {
+func exprAssetStamp(expr string) (string, uint64, bool) {
 	if ext.Default != nil && ext.Default.Ready() {
-		return "mem"
+		g := hookCacheGen.Load()
+		return fmt.Sprintf("mem:%d", g), g, true
 	}
 	dir := os.Getenv("xray.location.asset")
 	var fname string
@@ -1172,20 +1242,21 @@ func exprAssetStamp(expr string) string {
 		fname = "geoip.dat"
 	}
 	if fname == "" || dir == "" {
-		return dir
+		return dir, 0, false
 	}
 	info, err := os.Stat(filepath.Join(dir, fname))
 	if err != nil {
-		return dir + "|missing"
+		return dir + "|missing", 0, false
 	}
-	return fmt.Sprintf("%s|%d_%d", dir, info.ModTime().UnixNano(), info.Size())
+	return fmt.Sprintf("%s|%d_%d", dir, info.ModTime().UnixNano(), info.Size()), 0, false
 }
 
 func matchDomainExpr(expr, domain string, isIP bool) bool {
 	if isIP || domain == "" {
 		return false
 	}
-	key := expr + "|" + exprAssetStamp(expr)
+	stamp, genBefore, isMem := exprAssetStamp(expr)
+	key := expr + "|" + stamp
 	matcherCacheMu.RLock()
 	cached := domMatcherMap[key]
 	matcherCacheMu.RUnlock()
@@ -1202,10 +1273,12 @@ func matchDomainExpr(expr, domain string, isIP bool) bool {
 		return false
 	}
 	matcherCacheMu.Lock()
-	if len(domMatcherMap) >= 64 {
-		domMatcherMap = map[string]geodata.DomainMatcher{}
+	if !isMem || (ext.Default != nil && ext.Default.Ready() && hookCacheGen.Load() == genBefore) {
+		if len(domMatcherMap) >= 64 {
+			domMatcherMap = map[string]geodata.DomainMatcher{}
+		}
+		domMatcherMap[key] = m
 	}
-	domMatcherMap[key] = m
 	matcherCacheMu.Unlock()
 	return m.MatchAny(domain)
 }
@@ -1229,7 +1302,8 @@ func splitIPExprs(expr string) []string {
 }
 
 func matchIPExpr(expr string, ip xnet.IP) bool {
-	key := expr + "|" + exprAssetStamp(expr)
+	stamp, genBefore, isMem := exprAssetStamp(expr)
+	key := expr + "|" + stamp
 	matcherCacheMu.RLock()
 	cached := ipMatcherMap[key]
 	matcherCacheMu.RUnlock()
@@ -1246,10 +1320,12 @@ func matchIPExpr(expr string, ip xnet.IP) bool {
 		return false
 	}
 	matcherCacheMu.Lock()
-	if len(ipMatcherMap) >= 64 {
-		ipMatcherMap = map[string]geodata.IPMatcher{}
+	if !isMem || (ext.Default != nil && ext.Default.Ready() && hookCacheGen.Load() == genBefore) {
+		if len(ipMatcherMap) >= 64 {
+			ipMatcherMap = map[string]geodata.IPMatcher{}
+		}
+		ipMatcherMap[key] = m
 	}
-	ipMatcherMap[key] = m
 	matcherCacheMu.Unlock()
 	return m.Match(ip)
 }
