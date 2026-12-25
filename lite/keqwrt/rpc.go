@@ -1417,6 +1417,10 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		return c, nil
 
 	case "set_settings":
+		// A saved bad address makes every later start fail, which also removes the kill switch.
+		if err := validateProxyDNS(str("dnsProxy")); err != nil {
+			return nil, err
+		}
 		var vpnOn, ipv6Changed, fwChanged bool
 		_, err := ModifyState(statePath, func(st *State) error {
 			if v := str("dnsProxy"); v != "" {

@@ -402,3 +402,24 @@ func TestServiceMemoryLimitsAndOverviewFastPath(t *testing.T) {
 		t.Fatal("luci.keqwrt missing RAM overview.json fast path")
 	}
 }
+
+func TestBadProxyDNSIsRejectedBeforeSaving(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	if err := SaveState(statePath, DefaultState()); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"localhost", "https+local://1.1.1.1/dns-query"} {
+		payload := []byte(`{"dnsProxy":"` + bad + `"}`)
+		if _, err := HandleRPC("set_settings", payload, statePath, dir, filepath.Join(dir, "ctl.sock")); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+		st, err := LoadState(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.DnsProxy != DefaultState().DnsProxy {
+			t.Errorf("%s saved", st.DnsProxy)
+		}
+	}
+}

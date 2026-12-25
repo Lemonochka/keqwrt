@@ -323,6 +323,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	_ = f.Chmod(perm)
+	// UBIFS may keep the rename and lose the data on power loss
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
