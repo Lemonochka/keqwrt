@@ -26,13 +26,49 @@ find_sqfs() {
 	fi
 }
 
+mounted_core_dev() {
+	awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { dev = $1 } END { print dev }' /proc/mounts 2>/dev/null
+}
+
+core_process_running() {
+	local exe
+	for exe in /proc/[0-9]*/exe; do
+		[ "$exe" -ef "$XRAY_BIN" ] && return 0
+	done
+	return 1
+}
+
 mount_core() {
-	grep -q "/run/keqwrt/core squashfs " /proc/mounts 2>/dev/null && [ -x "$XRAY_BIN" ] && return 0
-	IMG=$(find_sqfs)
-	[ -n "$IMG" ] || { logger -t keqwrt "xray.sqfs not found"; return 1; }
+	local img dev loop_name backing i
+	img=$(find_sqfs)
+	dev=$(mounted_core_dev)
+	if [ -n "$dev" ] && [ -x "$XRAY_BIN" ]; then
+		backing=""
+		loop_name=${dev##*/}
+		[ -r "/sys/block/$loop_name/loop/backing_file" ] &&
+			IFS= read -r backing < "/sys/block/$loop_name/loop/backing_file" 2>/dev/null || true
+		if [ -z "$backing" ] || [ -z "$img" ]; then
+			return 0
+		fi
+		case "$backing" in
+			*"$img") return 0 ;;
+		esac
+		if [ "${KEQWRT_ALLOW_STALE_CORE:-0}" = "1" ] && core_process_running; then
+			return 0
+		fi
+		i=0
+		while core_process_running && [ "$i" -lt 10 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		core_process_running && return 0
+		while umount "$MNT_DIR" 2>/dev/null; do :; done
+		[ -z "$(mounted_core_dev)" ] || { logger -t keqwrt "could not unmount stale xray.sqfs"; return 1; }
+	fi
+	[ -n "$img" ] || { logger -t keqwrt "xray.sqfs not found"; return 1; }
 	modprobe loop 2>/dev/null || true
 	mkdir -p "$MNT_DIR"
-	mount -t squashfs -o loop,ro "$IMG" "$MNT_DIR"
+	mount -t squashfs -o loop,ro "$img" "$MNT_DIR"
 }
 
 sync_clock_once() {
@@ -205,7 +241,7 @@ reload_service() {
 	[ -f "$RUN_DIR/stopped" ] && return 0
 	mkdir -p "$RUN_DIR"
 	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
-	mount_core || return 1
+	KEQWRT_ALLOW_STALE_CORE=1 mount_core || return 1
 	read_vpn_flag || { logger -t keqwrt "could not read VPN state"; return 1; }
 	if [ "$VPN_ON" = "0" ]; then
 		stop_service

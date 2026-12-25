@@ -397,3 +397,129 @@ test('rollback of a volatile-only installation does not leave a failed image to 
 	assert.equal(fs.readFileSync(join(dir,'tmp/keqwrt/xray.sqfs'),'utf8'), 'old');
 	assert.ok(!fs.existsSync(join(dir,'share/xray.sqfs')));
 });
+
+test('apk and opkg postinst unmount stale squashfs on manual upgrade and stay hands-off during panel update', t => {
+	const pkgScript = source('build-packages.sh');
+	const apkPost = pkgScript.match(/cat > "\$WORK\/apk-postinst\.sh" <<'EOF'\n([\s\S]*?)\nEOF/)[1];
+	const ipkCorePost = pkgScript.match(/cat > "\$CORE_PKG\/CONTROL\/postinst" <<'EOF'\n([\s\S]*?)\nEOF/)[1];
+
+	for (const [label, rawScript] of [['apk', apkPost], ['ipk-core', ipkCorePost]]) {
+		for (const scenario of ['manual-running', 'manual-idle-mounted', 'panel-update']) {
+			const dir = temporary(t);
+			fs.mkdirSync(join(dir, 'run/core'), { recursive: true });
+			fs.mkdirSync(join(dir, 'update'), { recursive: true });
+			fs.mkdirSync(join(dir, 'tmp/keqwrt'), { recursive: true });
+			fs.mkdirSync(join(dir, 'etc/init.d'), { recursive: true });
+			fs.mkdirSync(join(dir, 'etc/uci-defaults'), { recursive: true });
+			fs.mkdirSync(join(dir, 'proc/42'), { recursive: true });
+			fs.writeFileSync(join(dir, 'run/core/xray'), 'old-core');
+			fs.writeFileSync(join(dir, 'tmp/keqwrt/xray.sqfs'), 'volatile');
+			fs.writeFileSync(join(dir, 'update/lock'), '');
+			fs.writeFileSync(join(dir, 'mounts'), '/dev/loop0 /var/run/keqwrt/core squashfs ro 0 0\n');
+			if (scenario === 'manual-running') {
+				fs.symlinkSync(join(dir, 'run/core/xray'), join(dir, 'proc/42/exe'));
+			} else if (scenario === 'manual-idle-mounted') {
+				fs.writeFileSync(join(dir, 'run/stopped'), '');
+			}
+			const log = join(dir, 'actions.log');
+			fs.writeFileSync(log, '');
+			fs.writeFileSync(join(dir, 'etc/init.d/keqwrt'),
+				'#!/bin/sh\n' +
+				'echo "init:$1" >> ./actions.log\n' +
+				'if [ "$1" = stop ]; then : > ./run/stopped; rm -f ./proc/42/exe; fi\n',
+				{ mode: 0o755 });
+			fs.writeFileSync(join(dir, 'etc/init.d/rpcd'),
+				'#!/bin/sh\necho "rpcd:$1" >> ./actions.log\n', { mode: 0o755 });
+			fs.writeFileSync(join(dir, 'etc/uci-defaults/99-keqwrt'),
+				'#!/bin/sh\necho "uci-defaults" >> ./actions.log\n', { mode: 0o755 });
+
+			const script = rawScript
+				.replaceAll('/var/run/keqwrt-update', './update')
+				.replaceAll('/var/run/keqwrt', './run')
+				.replaceAll('/tmp/keqwrt', './tmp/keqwrt')
+				.replaceAll('/etc/init.d', './etc/init.d')
+				.replaceAll('/etc/uci-defaults', './etc/uci-defaults')
+				.replaceAll('/proc/mounts', './mounts')
+				.replaceAll('/proc/', './proc/');
+			const res = shell(
+				'flock() { [ "$LOCKED" = "1" ] && return 1; return 0; }\n' +
+				'ubus() { echo "ubus:$*" >> ./actions.log; }\n' +
+				'umount() { echo "umount:$1" >> ./actions.log; : > ./mounts; }\n' +
+				'chmod() { :; }; sleep() { :; }\n' +
+				'LOCKED=$1\n' +
+				script,
+				[scenario === 'panel-update' ? '1' : '0'],
+				{ cwd: dir }
+			);
+			assert.equal(res.status, 0, `${label}/${scenario}: ${res.stderr}`);
+			const actions = fs.readFileSync(log, 'utf8');
+			if (scenario === 'panel-update') {
+				assert.ok(!actions.includes('umount:'), `${label}: must not touch mount during update.sh`);
+				assert.ok(!actions.includes('init:start'), `${label}: must not start during update.sh`);
+			} else if (scenario === 'manual-running') {
+				assert.ok(actions.includes('init:stop'), `${label}: must stop running daemon`);
+				assert.ok(actions.includes('umount:./run/core'), `${label}: must unmount old core`);
+				assert.ok(actions.includes('init:start'), `${label}: must restart daemon`);
+				assert.ok(!fs.existsSync(join(dir, 'tmp/keqwrt/xray.sqfs')), `${label}: must drop stale volatile sqfs`);
+				assert.ok(!fs.existsSync(join(dir, 'run/stopped')), `${label}: stopped marker must be cleared`);
+			} else {
+				assert.ok(actions.includes('umount:./run/core'), `${label}: must unmount idle stale core`);
+				assert.ok(!actions.includes('init:start'), `${label}: must not start when VPN was off`);
+				assert.ok(fs.existsSync(join(dir, 'run/stopped')), `${label}: existing stopped marker preserved`);
+			}
+		}
+	}
+});
+
+test('mount_core and rpcd ensure_bin remount a deleted loop backing image but keep overlayfs mounts', t => {
+	const initSrc = source('files/etc/init.d/keqwrt');
+	const rpcSrc = source('files/usr/libexec/rpcd/luci.keqwrt');
+	const initFns = initSrc.slice(initSrc.indexOf('find_sqfs() {'), initSrc.indexOf('sync_clock_once() {'));
+	const rpcFns = rpcSrc.slice(rpcSrc.indexOf('core_busy() {'), rpcSrc.indexOf('case "$1" in'));
+
+	for (const [label, fnSrc, call] of [
+		['init.d', initFns, 'mount_core'],
+		['rpcd', rpcFns, 'ensure_bin']
+	]) {
+		for (const [backing, expectRemount] of [
+			['/usr/share/keqwrt/xray.sqfs', false],
+			['/overlay/upper/usr/share/keqwrt/xray.sqfs', false],
+			['/usr/share/keqwrt/xray.sqfs (deleted)', true],
+			['/overlay/upper/usr/share/keqwrt/xray.sqfs (deleted)', true]
+		]) {
+			const dir = temporary(t);
+			fs.mkdirSync(join(dir, 'run/core'), { recursive: true });
+			fs.mkdirSync(join(dir, 'usr/share/keqwrt'), { recursive: true });
+			fs.mkdirSync(join(dir, 'sys/block/loop0/loop'), { recursive: true });
+			fs.mkdirSync(join(dir, 'proc'), { recursive: true });
+			fs.writeFileSync(join(dir, 'run/core/xray'), '#!/bin/sh\n', { mode: 0o755 });
+			fs.writeFileSync(join(dir, 'usr/share/keqwrt/xray.sqfs'), 'new');
+			fs.writeFileSync(join(dir, 'mounts'), '/dev/loop0 /var/run/keqwrt/core squashfs ro 0 0\n');
+			fs.writeFileSync(join(dir, 'sys/block/loop0/loop/backing_file'),
+				backing.replace('/usr/share/keqwrt/xray.sqfs', join(dir, 'usr/share/keqwrt/xray.sqfs')) + '\n');
+			const log = join(dir, 'ops.log');
+			fs.writeFileSync(log, '');
+			const patched = fnSrc
+				.replaceAll('/usr/share/keqwrt/xray.sqfs', './usr/share/keqwrt/xray.sqfs')
+				.replaceAll('/tmp/keqwrt/xray.sqfs', './tmp/keqwrt/xray.sqfs')
+				.replaceAll('/proc/mounts', './mounts')
+				.replaceAll('/proc/', './proc/')
+				.replaceAll('/sys/block/', './sys/block/');
+			const res = shell(
+				'SQFS_FLASH="$PWD/usr/share/keqwrt/xray.sqfs"; SQFS_TMP="$PWD/tmp/keqwrt/xray.sqfs"\n' +
+				'MNT_DIR=./run/core; XRAY_BIN=./run/core/xray\n' +
+				'logger() { :; }; modprobe() { :; }\n' +
+				'umount() { [ -s ./mounts ] || return 1; echo "umount" >> ./ops.log; : > ./mounts; rm -f ./run/core/xray; }\n' +
+				'mount() { echo "mount:$*" >> ./ops.log; touch ./run/core/xray; chmod 755 ./run/core/xray; }\n' +
+				patched.replaceAll('./usr/share/keqwrt/xray.sqfs', '$PWD/usr/share/keqwrt/xray.sqfs')
+					.replaceAll('./tmp/keqwrt/xray.sqfs', '$PWD/tmp/keqwrt/xray.sqfs') + '\n' + call + '\n',
+				[],
+				{ cwd: dir }
+			);
+			assert.equal(res.status, 0, `${label} (${backing}): ${res.stderr}`);
+			const ops = fs.readFileSync(log, 'utf8');
+			assert.equal(ops.includes('umount'), expectRemount, `${label} (${backing}): ops=${ops}`);
+			assert.equal(ops.includes('mount:'), expectRemount, `${label} (${backing}): ops=${ops}`);
+		}
+	}
+});

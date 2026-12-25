@@ -25,19 +25,41 @@ daemon_alive() {
 	[ -n "$DPID" ] && [ -d "/proc/$DPID" ]
 }
 
+core_busy() {
+	local exe
+	for exe in /proc/[0-9]*/exe; do
+		[ "$exe" -ef "$XRAY_BIN" ] && return 0
+	done
+	return 1
+}
+
 ensure_bin() {
-	[ -x "$XRAY_BIN" ] && return 0
-	FOUND_IMG=""
+	local img target="" dev loop_name backing=""
 	for img in /tmp/keqwrt/xray.sqfs /usr/share/keqwrt/xray.sqfs; do
 		if [ -f "$img" ]; then
-			FOUND_IMG="$img"
-			modprobe loop 2>/dev/null || true
-			mkdir -p "$MNT_DIR"
-			mount -t squashfs -o loop,ro "$img" "$MNT_DIR" 2>/dev/null && [ -x "$XRAY_BIN" ] && return 0
+			target="$img"
+			break
 		fi
 	done
-	[ -n "$FOUND_IMG" ] && return 2
-	return 1
+	if [ -x "$XRAY_BIN" ]; then
+		dev=$(awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { d = $1 } END { print d }' /proc/mounts 2>/dev/null)
+		if [ -n "$dev" ] && [ -n "$target" ]; then
+			loop_name=${dev##*/}
+			[ -r "/sys/block/$loop_name/loop/backing_file" ] &&
+				IFS= read -r backing < "/sys/block/$loop_name/loop/backing_file" 2>/dev/null || true
+		fi
+		case "$backing" in
+			""|*"$target") return 0 ;;
+		esac
+		core_busy && return 0
+		while umount "$MNT_DIR" 2>/dev/null; do :; done
+		[ ! -x "$XRAY_BIN" ] || return 0
+	fi
+	[ -n "$target" ] || return 1
+	modprobe loop 2>/dev/null || true
+	mkdir -p "$MNT_DIR"
+	mount -t squashfs -o loop,ro "$target" "$MNT_DIR" 2>/dev/null && [ -x "$XRAY_BIN" ] && return 0
+	return 2
 }
 
 case "$1" in
