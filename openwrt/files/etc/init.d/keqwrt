@@ -26,10 +26,6 @@ find_sqfs() {
 	fi
 }
 
-mounted_core_dev() {
-	awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { dev = $1 } END { print dev }' /proc/mounts 2>/dev/null
-}
-
 core_process_running() {
 	local exe
 	for exe in /proc/[0-9]*/exe; do
@@ -39,31 +35,22 @@ core_process_running() {
 }
 
 mount_core() {
-	local img dev loop_name backing i
+	mkdir -p "$RUN_DIR"
+	( flock 8; mount_core_locked ) 8>"$RUN_DIR/mount.lock"
+}
+
+mount_core_locked() {
+	local img dev backing=""
 	img=$(find_sqfs)
-	dev=$(mounted_core_dev)
+	dev=$(awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { d = $1 } END { print d }' /proc/mounts 2>/dev/null)
 	if [ -n "$dev" ] && [ -x "$XRAY_BIN" ]; then
-		backing=""
-		loop_name=${dev##*/}
-		[ -r "/sys/block/$loop_name/loop/backing_file" ] &&
-			IFS= read -r backing < "/sys/block/$loop_name/loop/backing_file" 2>/dev/null || true
-		if [ -z "$backing" ] || [ -z "$img" ]; then
-			return 0
-		fi
-		case "$backing" in
-			*"$img") return 0 ;;
-		esac
-		if [ "${KEQWRT_ALLOW_STALE_CORE:-0}" = "1" ] && core_process_running; then
-			return 0
-		fi
-		i=0
-		while core_process_running && [ "$i" -lt 10 ]; do
-			sleep 1
-			i=$((i + 1))
-		done
-		core_process_running && return 0
-		while umount "$MNT_DIR" 2>/dev/null; do :; done
-		[ -z "$(mounted_core_dev)" ] || { logger -t keqwrt "could not unmount stale xray.sqfs"; return 1; }
+		[ -n "$img" ] || return 0
+		read -r backing 2>/dev/null < "/sys/block/${dev##*/}/loop/backing_file"
+		case "$backing" in ""|*"$img") return 0 ;; esac
+		# start.seq lives from start to stop: do not pull the image from under a working tunnel
+		[ -f "$RUN_DIR/start.seq" ] && core_process_running && return 0
+		# lazy: the calling "ctl rpc" and a stopping daemon still run from the old image
+		while umount -l "$MNT_DIR" 2>/dev/null; do :; done
 	fi
 	[ -n "$img" ] || { logger -t keqwrt "xray.sqfs not found"; return 1; }
 	modprobe loop 2>/dev/null || true
@@ -241,7 +228,7 @@ reload_service() {
 	[ -f "$RUN_DIR/stopped" ] && return 0
 	mkdir -p "$RUN_DIR"
 	/usr/libexec/keqwrt/ipv6.sh reapply || logger -t keqwrt "could not reapply router IPv6 setting"
-	KEQWRT_ALLOW_STALE_CORE=1 mount_core || return 1
+	mount_core || return 1
 	read_vpn_flag || { logger -t keqwrt "could not read VPN state"; return 1; }
 	if [ "$VPN_ON" = "0" ]; then
 		stop_service

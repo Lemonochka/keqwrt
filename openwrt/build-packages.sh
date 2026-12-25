@@ -81,11 +81,36 @@ Installed-Size: ${INSTALLED_UI}
 Description: keqwrt native OpenWrt VPN client (VLESS Reality/XHTTP, Hysteria2, AmneziaWG)
 EOF
 
-cat > "$UI_PKG/CONTROL/postinst" <<'EOF'
+cat > "$WORK/update-active.sh" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+# update.sh stops, remounts and restarts the core itself. A mere update check holds the same lock.
+update_active() {
+	grep -q '"state":"installing"' /var/run/keqwrt-update/status.json 2>/dev/null &&
+		! flock -n 8 8</var/run/keqwrt-update/lock
+}
+EOF
+
+cat > "$WORK/remount-core.sh" <<'EOF'
+if ! update_active; then
+	rm -f /tmp/keqwrt/xray.sqfs
+	was_up=0
+	if [ -f /var/run/keqwrt/start.seq ]; then
+		was_up=1
+		/etc/init.d/keqwrt stop >/dev/null 2>&1 || true
+	fi
+	while umount -l /var/run/keqwrt/core 2>/dev/null; do :; done
+	[ "$was_up" = 0 ] || /etc/init.d/keqwrt start >/dev/null 2>&1 || true
+fi
+EOF
+
+cat "$WORK/update-active.sh" - > "$UI_PKG/CONTROL/postinst" <<'EOF'
 [ -x /etc/uci-defaults/99-keqwrt ] && /etc/uci-defaults/99-keqwrt && rm -f /etc/uci-defaults/99-keqwrt
 /etc/init.d/keqwrt enable >/dev/null 2>&1 || true
+# opkg ran prerm of the old package, which stopped the VPN. start obeys the saved VPN switch.
+if [ -d /var/run/keqwrt ] && [ -f /etc/keqwrt/state.json ] && ! update_active; then
+	/etc/init.d/keqwrt start >/dev/null 2>&1 || true
+fi
 exit 0
 EOF
 cat > "$UI_PKG/CONTROL/prerm" <<'EOF'
@@ -129,81 +154,13 @@ ensure_apk_mkpkg() {
 
 APK_BIN="$(ensure_apk_mkpkg)"
 
-cat > "$WORK/apk-postinst.sh" <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
+cat "$WORK/update-active.sh" - "$WORK/remount-core.sh" > "$WORK/apk-postinst.sh" <<'EOF'
 chmod 0755 /etc/init.d/keqwrt /etc/uci-defaults/99-keqwrt /usr/libexec/keqwrt/firewall.sh /usr/libexec/keqwrt/ipv6.sh /usr/libexec/keqwrt/update.sh /usr/libexec/rpcd/luci.keqwrt 2>/dev/null || true
-
-update_active() {
-	[ -f /var/run/keqwrt-update/lock ] && command -v flock >/dev/null 2>&1 &&
-		! flock -n 8 8</var/run/keqwrt-update/lock 2>/dev/null
-}
-
-core_running() {
-	for exe in /proc/[0-9]*/exe; do
-		[ "$exe" -ef /var/run/keqwrt/core/xray ] && return 0
-	done
-	return 1
-}
-
-core_mounted() {
-	awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null
-}
-
-was_running=0
-had_stopped=0
-stopped_core=0
-if ! update_active; then
-	rm -f /tmp/keqwrt/xray.sqfs
-	if core_running || core_mounted; then
-		core_running && was_running=1
-		[ -f /var/run/keqwrt/stopped ] && had_stopped=1
-		stopped_core=1
-		if command -v ubus >/dev/null 2>&1; then
-			ubus call service delete '{"name":"keqwrt"}' >/dev/null 2>&1 || true
-		fi
-		[ -x /etc/init.d/keqwrt ] && /etc/init.d/keqwrt stop >/dev/null 2>&1 || true
-		i=0
-		while [ "$i" -lt 15 ] && core_running; do
-			sleep 1
-			i=$((i + 1))
-		done
-		if core_running; then
-			for exe in /proc/[0-9]*/exe; do
-				[ "$exe" -ef /var/run/keqwrt/core/xray ] || continue
-				pid=${exe%/exe}
-				kill -TERM "${pid##*/}" 2>/dev/null || true
-			done
-			i=0
-			while [ "$i" -lt 5 ] && core_running; do
-				sleep 1
-				i=$((i + 1))
-			done
-		fi
-		j=0
-		while core_mounted && [ "$j" -lt 10 ]; do
-			umount /var/run/keqwrt/core 2>/dev/null && continue
-			if command -v ubus >/dev/null 2>&1; then
-				ubus call service delete '{"name":"keqwrt"}' >/dev/null 2>&1 || true
-			fi
-			sleep 1
-			j=$((j + 1))
-		done
-	fi
-fi
-
 [ -x /etc/uci-defaults/99-keqwrt ] && /etc/uci-defaults/99-keqwrt
 rm -f /etc/uci-defaults/99-keqwrt
 /etc/init.d/keqwrt enable >/dev/null 2>&1 || true
-
-if [ "$was_running" = "1" ]; then
-	rm -f /var/run/keqwrt/stopped
-	/etc/init.d/keqwrt start >/dev/null 2>&1 || true
-elif [ "$stopped_core" = "1" ] && [ "$had_stopped" = "0" ]; then
-	rm -f /var/run/keqwrt/stopped
-fi
-exit 0
 EOF
+echo 'exit 0' >> "$WORK/apk-postinst.sh"
 
 cat > "$WORK/apk-prerm.sh" <<'EOF'
 #!/bin/sh
@@ -242,74 +199,8 @@ Architecture: all
 Installed-Size: ${SZ}
 Description: xray-lite squashfs core for keqwrt (${a})
 EOF
-	cat > "$CORE_PKG/CONTROL/postinst" <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
-
-update_active() {
-	[ -f /var/run/keqwrt-update/lock ] && command -v flock >/dev/null 2>&1 &&
-		! flock -n 8 8</var/run/keqwrt-update/lock 2>/dev/null
-}
-
-core_running() {
-	for exe in /proc/[0-9]*/exe; do
-		[ "$exe" -ef /var/run/keqwrt/core/xray ] && return 0
-	done
-	return 1
-}
-
-core_mounted() {
-	awk '$2 ~ /\/run\/keqwrt\/core$/ && $3 == "squashfs" { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null
-}
-
-if ! update_active; then
-	rm -f /tmp/keqwrt/xray.sqfs
-	if core_running || core_mounted; then
-		was_running=0
-		had_stopped=0
-		core_running && was_running=1
-		[ -f /var/run/keqwrt/stopped ] && had_stopped=1
-		if command -v ubus >/dev/null 2>&1; then
-			ubus call service delete '{"name":"keqwrt"}' >/dev/null 2>&1 || true
-		fi
-		[ -x /etc/init.d/keqwrt ] && /etc/init.d/keqwrt stop >/dev/null 2>&1 || true
-		i=0
-		while [ "$i" -lt 15 ] && core_running; do
-			sleep 1
-			i=$((i + 1))
-		done
-		if core_running; then
-			for exe in /proc/[0-9]*/exe; do
-				[ "$exe" -ef /var/run/keqwrt/core/xray ] || continue
-				pid=${exe%/exe}
-				kill -TERM "${pid##*/}" 2>/dev/null || true
-			done
-			i=0
-			while [ "$i" -lt 5 ] && core_running; do
-				sleep 1
-				i=$((i + 1))
-			done
-		fi
-		j=0
-		while core_mounted && [ "$j" -lt 10 ]; do
-			umount /var/run/keqwrt/core 2>/dev/null && continue
-			if command -v ubus >/dev/null 2>&1; then
-				ubus call service delete '{"name":"keqwrt"}' >/dev/null 2>&1 || true
-			fi
-			sleep 1
-			j=$((j + 1))
-		done
-		[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
-		if [ "$was_running" = "1" ]; then
-			rm -f /var/run/keqwrt/stopped
-			[ -x /etc/init.d/keqwrt ] && /etc/init.d/keqwrt start >/dev/null 2>&1 || true
-		elif [ "$had_stopped" = "0" ]; then
-			rm -f /var/run/keqwrt/stopped
-		fi
-	fi
-fi
-exit 0
-EOF
+	cat "$WORK/update-active.sh" "$WORK/remount-core.sh" > "$CORE_PKG/CONTROL/postinst"
+	echo 'exit 0' >> "$CORE_PKG/CONTROL/postinst"
 	chmod 0755 "$CORE_PKG/CONTROL/postinst"
 	make_ipk "$CORE_PKG" "$DIST/keqwrt-core_${VERSION}_${a}.ipk"
 
