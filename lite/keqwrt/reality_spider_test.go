@@ -100,6 +100,12 @@ func TestParseRealitySpider(t *testing.T) {
 			wantY: []int64{0, 0, 1, 1, 0, 0, 0, 0, 0, 0},
 		},
 		{
+			name:  "values that would exhaust router memory are rejected",
+			raw:   "/?p=2000000000&c=100000&t=17&i=60001&r=100-60001",
+			wantX: "/",
+			wantY: []int64{0, 0, 0, 0, 0, 0, 0, 0, 100, 100},
+		},
+		{
 			name:  "protocol-relative host is stripped",
 			raw:   "//evil.example/a?p=4-8&x=1",
 			wantX: "/a?x=1",
@@ -137,6 +143,23 @@ func TestParseRealitySpider(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRealityFingerprint(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                         "chrome",
+		" Firefox ":                "firefox",
+		"HelloFirefox_148":         "hellofirefox_148",
+		"HelloGolang":              "chrome",
+		"HelloChrome_100_PSK":      "chrome",
+		"hellochrome_112_psk_shuf": "chrome",
+		"hellochrome_115_pq_psk":   "chrome",
+		"hellochrome_115_pq":       "hellochrome_115_pq",
+	} {
+		if got := realityFingerprint(raw); got != want {
+			t.Errorf("realityFingerprint(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 
@@ -571,6 +594,16 @@ func TestRealityFallbackDoesNotPanic(t *testing.T) {
 			minPadding:    8,
 			maxPadding:    12,
 			minRequestCnt: 2,
+		},
+		{
+			name:          "tcp_golang_fp_and_huge_padding_safe",
+			transport:     "tcp",
+			spx:           "/big?p=2000000000",
+			fp:            "HelloGolang",
+			wantFirstURI:  "/big",
+			minPadding:    0,
+			maxPadding:    0,
+			minRequestCnt: 1,
 		},
 		{
 			name:          "tcp_negative_spider_params_safe",

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
 	"os"
@@ -794,7 +793,7 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 		}
 		spiderX, spiderY := parseRealitySpider(srv.RealitySPX)
 		rc := &reality.Config{
-			Fingerprint: strings.ToLower(firstNonEmpty(srv.FP, "chrome")),
+			Fingerprint: realityFingerprint(srv.FP),
 			ServerName:  srv.SNI,
 			PublicKey:   pub,
 			ShortId:     sid,
@@ -1833,6 +1832,15 @@ func decodeRealityShortID(s string) ([]byte, error) {
 	return out, nil
 }
 
+// reality.UClient panics on hellogolang and PSK presets: their hello is not built before the handshake.
+func realityFingerprint(raw string) string {
+	fp := strings.ToLower(firstNonEmpty(raw, "chrome"))
+	if fp == "hellogolang" || strings.Contains(fp, "_psk") {
+		return "chrome"
+	}
+	return fp
+}
+
 // parseRealitySpider normalizes SpiderX and always returns a 10-element SpiderY slice
 // required by reality.UClient when a server falls back to a real certificate.
 func parseRealitySpider(raw string) (string, []int64) {
@@ -1849,14 +1857,14 @@ func parseRealitySpider(raw string) (string, []int64) {
 		return "/", spiderY
 	}
 	q := u.Query()
-	parseRange := func(param string, idx int) {
+	parseRange := func(param string, idx int, limit int64) {
 		if val := strings.TrimSpace(q.Get(param)); val != "" {
 			aStr, bStr, hasDash := strings.Cut(val, "-")
 			a, errA := strconv.ParseInt(strings.TrimSpace(aStr), 10, 64)
-			if errA == nil && a >= 0 && a <= math.MaxInt32 {
+			if errA == nil && a >= 0 && a <= limit {
 				b := a
 				if hasDash {
-					if parsedB, errB := strconv.ParseInt(strings.TrimSpace(bStr), 10, 64); errB == nil && parsedB >= 0 && parsedB <= math.MaxInt32 {
+					if parsedB, errB := strconv.ParseInt(strings.TrimSpace(bStr), 10, 64); errB == nil && parsedB >= 0 && parsedB <= limit {
 						b = parsedB
 					}
 				}
@@ -1869,11 +1877,12 @@ func parseRealitySpider(raw string) (string, []int64) {
 		}
 		q.Del(param)
 	}
-	parseRange("p", 0) // padding
-	parseRange("c", 2) // concurrency
-	parseRange("t", 4) // times
-	parseRange("i", 6) // interval
-	parseRange("r", 8) // return
+	// Unbounded values from a link exhaust router memory or hang the dial.
+	parseRange("p", 0, 4096)  // padding, bytes
+	parseRange("c", 2, 16)    // concurrency
+	parseRange("t", 4, 16)    // times
+	parseRange("i", 6, 60000) // interval, ms
+	parseRange("r", 8, 60000) // return, ms
 	u.RawQuery = q.Encode()
 	u.Scheme = ""
 	u.Host = ""
