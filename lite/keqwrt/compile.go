@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -791,15 +792,17 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 		if err != nil {
 			return nil, err
 		}
+		spiderX, spiderY := parseRealitySpider(srv.RealitySPX)
 		rc := &reality.Config{
-			Fingerprint: firstNonEmpty(srv.FP, "chrome"),
+			Fingerprint: strings.ToLower(firstNonEmpty(srv.FP, "chrome")),
 			ServerName:  srv.SNI,
 			PublicKey:   pub,
 			ShortId:     sid,
-			SpiderX:     srv.RealitySPX,
+			SpiderX:     spiderX,
+			SpiderY:     spiderY,
 		}
 		if srv.RealityPQV != "" {
-			if pqv, ok := decodeKeyBytes(srv.RealityPQV); ok {
+			if pqv, ok := decodeKeyBytes(srv.RealityPQV); ok && len(pqv) == 1952 {
 				rc.Mldsa65Verify = pqv
 			}
 		}
@@ -1828,6 +1831,57 @@ func decodeRealityShortID(s string) ([]byte, error) {
 	}
 	copy(out, b)
 	return out, nil
+}
+
+// parseRealitySpider normalizes SpiderX and always returns a 10-element SpiderY slice
+// required by reality.UClient when a server falls back to a real certificate.
+func parseRealitySpider(raw string) (string, []int64) {
+	spiderY := make([]int64, 10)
+	spx := strings.TrimSpace(raw)
+	if spx == "" {
+		return "/", spiderY
+	}
+	if spx[0] != '/' {
+		spx = "/" + spx
+	}
+	u, err := url.Parse(spx)
+	if err != nil || u == nil {
+		return "/", spiderY
+	}
+	q := u.Query()
+	parseRange := func(param string, idx int) {
+		if val := strings.TrimSpace(q.Get(param)); val != "" {
+			aStr, bStr, hasDash := strings.Cut(val, "-")
+			a, errA := strconv.ParseInt(strings.TrimSpace(aStr), 10, 64)
+			if errA == nil && a >= 0 && a <= math.MaxInt32 {
+				b := a
+				if hasDash {
+					if parsedB, errB := strconv.ParseInt(strings.TrimSpace(bStr), 10, 64); errB == nil && parsedB >= 0 && parsedB <= math.MaxInt32 {
+						b = parsedB
+					}
+				}
+				if b < a {
+					a, b = b, a
+				}
+				spiderY[idx] = a
+				spiderY[idx+1] = b
+			}
+		}
+		q.Del(param)
+	}
+	parseRange("p", 0) // padding
+	parseRange("c", 2) // concurrency
+	parseRange("t", 4) // times
+	parseRange("i", 6) // interval
+	parseRange("r", 8) // return
+	u.RawQuery = q.Encode()
+	u.Scheme = ""
+	u.Host = ""
+	clean := u.String()
+	if clean == "" || clean[0] != '/' {
+		clean = "/" + clean
+	}
+	return clean, spiderY
 }
 
 func wgKeyToHex(s string) (string, error) {
