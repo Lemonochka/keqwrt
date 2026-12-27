@@ -24,7 +24,8 @@ import (
 const (
 	DefaultPingURL     = "https://connectivitycheck.gstatic.com/generate_204"
 	DefaultPingTimeout = 4 * time.Second
-	pingBatchSize      = 4
+	pingBatchSize      = 2
+	pingWorkers        = 2
 )
 
 // ProxyPingURL is overridden only in unit tests against a local 204 endpoint.
@@ -53,47 +54,122 @@ func PingServersBatched(servers []ServerNode, ipv6 bool, timeout time.Duration, 
 		timeout = DefaultPingTimeout
 	}
 
+	type job struct {
+		start, end int
+		retry      bool
+	}
+	type result struct {
+		idx   int
+		out   PingOutcome
+		retry bool
+	}
+
+	count := (len(servers) + pingBatchSize - 1) / pingBatchSize
+	jobs := make(chan job, count+len(servers))
+	done := make(chan result, pingWorkers*pingBatchSize)
 	for start := 0; start < len(servers); start += pingBatchSize {
-		end := start + pingBatchSize
-		if end > len(servers) {
-			end = len(servers)
-		}
-		pingBatch(servers[start:end], outcomes[start:end], ipv6, timeout)
-		if onBatch != nil {
-			part := make(map[string]PingOutcome, end-start)
-			for i := start; i < end; i++ {
-				if servers[i].ID != "" {
-					part[servers[i].ID] = outcomes[i]
-				}
+		jobs <- job{start, min(start+pingBatchSize, len(servers)), false}
+	}
+	var wg sync.WaitGroup
+	for range min(pingWorkers, count) {
+		wg.Go(func() {
+			for j := range jobs {
+				pingBatch(servers[j.start:j.end], ipv6, timeout, func(i int, out PingOutcome, networkFailure bool) {
+					done <- result{j.start + i, out, networkFailure && !j.retry}
+				})
 			}
+		})
+	}
+
+	var part map[string]PingOutcome
+	var publish <-chan time.Time
+	flush := func() {
+		if len(part) > 0 {
 			onBatch(part)
+			part = nil
+			publish = nil
 		}
 	}
+	for remaining := len(servers); remaining > 0; {
+		select {
+		case <-publish:
+			flush()
+		case r := <-done:
+			if r.retry {
+				jobs <- job{r.idx, r.idx + 1, true}
+				continue
+			}
+			remaining--
+			outcomes[r.idx] = r.out
+			n := &servers[r.idx]
+			applyPingOutcome(n, r.out)
+			if onBatch != nil && n.ID != "" {
+				if part == nil {
+					part = make(map[string]PingOutcome)
+					publish = time.After(250 * time.Millisecond)
+				}
+				part[n.ID] = r.out
+				if len(part) >= pingWorkers*pingBatchSize {
+					flush()
+				}
+			}
+		}
+	}
+	close(jobs)
+	flush()
+	wg.Wait()
 	return outcomes
 }
 
-func pingBatch(batch []ServerNode, out []PingOutcome, ipv6 bool, timeout time.Duration) {
+func pingBatch(batch []ServerNode, ipv6 bool, timeout time.Duration, report func(int, PingOutcome, bool)) {
 	type item struct {
 		idx int
-		tag string
+		ob  *core.OutboundHandlerConfig
 	}
 	var valid []item
-	var outbounds []*core.OutboundHandlerConfig
-
 	for i := range batch {
 		tag := "ping_" + string(rune('a'+i))
 		ob, err := buildServerOutboundWithStrategy(tag, &batch[i], ipv6)
 		if err != nil {
-			applyPingOutcome(&batch[i], PingOutcome{})
+			report(i, PingOutcome{}, false)
 			continue
 		}
-		valid = append(valid, item{idx: i, tag: tag})
-		outbounds = append(outbounds, ob)
+		valid = append(valid, item{i, ob})
 	}
-	if len(outbounds) == 0 {
+	if len(valid) == 0 {
 		return
 	}
+	var run func([]item)
+	run = func(group []item) {
+		var outbounds []*core.OutboundHandlerConfig
+		for _, it := range group {
+			outbounds = append(outbounds, it.ob)
+		}
+		inst, err := startPingCore(outbounds)
+		if err != nil {
+			if len(group) == 1 {
+				report(group[0].idx, PingOutcome{}, false)
+				return
+			}
+			mid := len(group) / 2
+			run(group[:mid])
+			run(group[mid:])
+			return
+		}
+		defer inst.Close()
+		var probes sync.WaitGroup
+		for _, it := range group {
+			probes.Go(func() {
+				ms, ok := probeOutboundHTTP(inst, it.ob.Tag, ProxyPingURL, timeout)
+				report(it.idx, PingOutcome{Ms: ms, OK: ok}, !ok)
+			})
+		}
+		probes.Wait()
+	}
+	run(valid)
+}
 
+func startPingCore(outbounds []*core.OutboundHandlerConfig) (*core.Instance, error) {
 	// Omit applog.Config so core.New never replaces the process-wide log handler.
 	cfg := &core.Config{
 		App: []*serial.TypedMessage{
@@ -106,32 +182,13 @@ func pingBatch(batch []ServerNode, out []PingOutcome, ipv6 bool, timeout time.Du
 	}
 	inst, err := core.New(cfg)
 	if err != nil {
-		for _, it := range valid {
-			applyPingOutcome(&batch[it.idx], PingOutcome{})
-		}
-		return
+		return nil, err
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
-		for _, it := range valid {
-			applyPingOutcome(&batch[it.idx], PingOutcome{})
-		}
-		return
+		return nil, err
 	}
-	defer inst.Close()
-
-	var wg sync.WaitGroup
-	for _, it := range valid {
-		wg.Add(1)
-		go func(it item) {
-			defer wg.Done()
-			ms, ok := probeOutboundHTTP(inst, it.tag, ProxyPingURL, timeout)
-			res := PingOutcome{Ms: ms, OK: ok}
-			out[it.idx] = res
-			applyPingOutcome(&batch[it.idx], res)
-		}(it)
-	}
-	wg.Wait()
+	return inst, nil
 }
 
 func applyPingOutcome(n *ServerNode, res PingOutcome) {

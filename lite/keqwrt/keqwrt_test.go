@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -546,6 +547,64 @@ func TestLiveHysteria2TransportsProxyPingAndAutoFailover(t *testing.T) {
 		}
 		nodes[i] = n
 	}
+
+	t.Run("bad neighbor in subscription", func(t *testing.T) {
+		link := links[3].uri
+		body := "vless://invalid-uuid-too-long-to-be-a-custom-identifier@127.0.0.1:443#Bad\n" + link
+		_, sub, err := keqwrt.ParseInput(base64.StdEncoding.EncodeToString([]byte(body)))
+		if err != nil || len(sub) != 2 || sub[1].ID != nodes[3].ID {
+			t.Fatalf("subscription parse: %d nodes, %v", len(sub), err)
+		}
+		solo := []keqwrt.ServerNode{nodes[3]}
+		if !keqwrt.PingServersProxy(solo, false, 4*time.Second)[0].OK {
+			t.Fatal("standalone probe failed")
+		}
+		res := keqwrt.PingServersProxy(sub, false, 4*time.Second)
+		if res[0].OK || sub[0].FailCount != 1 || !res[1].OK || sub[1].Dead {
+			t.Errorf("mixed subscription: %+v", res)
+		}
+	})
+	t.Run("temporary failure", func(t *testing.T) {
+		var requests atomic.Int32
+		target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer target.Close()
+		prev := keqwrt.ProxyPingURL
+		keqwrt.ProxyPingURL = target.URL
+		defer func() { keqwrt.ProxyPingURL = prev }()
+		pair := []keqwrt.ServerNode{nodes[3], nodes[7]}
+		seen := map[string]bool{}
+		keqwrt.PingServersBatched(pair, false, 4*time.Second, func(part map[string]keqwrt.PingOutcome) {
+			for id, res := range part {
+				if seen[id] || res.OK != (id == pair[0].ID) {
+					t.Errorf("published %+v", part)
+				}
+				seen[id] = true
+			}
+		})
+		if len(seen) != 2 || pair[0].Ping == nil || pair[0].FailCount != 0 || !pair[1].Dead || pair[1].FailCount != 1 {
+			t.Errorf("seen=%v failures=%d,%d", seen, pair[0].FailCount, pair[1].FailCount)
+		}
+	})
+	t.Run("fast results before slow neighbor", func(t *testing.T) {
+		list := []keqwrt.ServerNode{nodes[7], nodes[3], nodes[0], nodes[2], nodes[4]}
+		start := time.Now()
+		var fast time.Duration
+		keqwrt.PingServersBatched(list, false, time.Second, func(part map[string]keqwrt.PingOutcome) {
+			if part[list[4].ID].OK {
+				fast = time.Since(start)
+			}
+		})
+		t.Logf("fifth result %v, total %v", fast, time.Since(start))
+		if fast == 0 || fast >= time.Second {
+			t.Error("fifth server blocked by first")
+		}
+	})
 
 	outcomes := keqwrt.PingServersProxy(nodes, false, 4*time.Second)
 	for i, l := range links {
