@@ -547,7 +547,7 @@ func TestStreamFetchViaDaemonTunnelAndRunCLI(t *testing.T) {
 	rc := RunCLI([]string{
 		"fetch",
 		"-sock", sockPath,
-		"-url", "https://github.com/Lemonochka/keqwrt/releases/download/v0.2.4/keqwrt-0.2.4-arm64.tar.gz",
+		"-url", "https://github.com/Lemonochka/keqwrt/releases/download/v0.2.5/keqwrt-0.2.5-arm64.tar.gz",
 		"-out", outOK,
 		"-max", strconv.Itoa(len(payload)),
 		"-timeout", "30",
