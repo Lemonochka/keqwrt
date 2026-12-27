@@ -111,6 +111,9 @@ func ParseServerURI(line string) (ServerNode, error) {
 	if strings.HasPrefix(lowHead, "hy2://") || strings.HasPrefix(lowHead, "hysteria2://") || strings.HasPrefix(lowHead, "hysteria://") {
 		return parseHysteria2Raw(head, rawName)
 	}
+	if strings.HasPrefix(lowHead, "vpn://") {
+		return parseVPNURI(head, rawName)
+	}
 
 	u, err := url.Parse(head)
 	if err != nil {
@@ -508,11 +511,89 @@ func intInRange(raw string, minVal, maxVal int) int {
 	return n
 }
 
-var awgAllowedKeys = map[string]bool{
-	"jc": true, "jmin": true, "jmax": true,
-	"s1": true, "s2": true, "s3": true, "s4": true,
-	"h1": true, "h2": true, "h3": true, "h4": true,
-	"i1": true, "i2": true, "i3": true, "i4": true, "i5": true,
+func parseVPNURI(head, rawName string) (ServerNode, error) {
+	payload := strings.TrimSpace(head[len("vpn://"):])
+	if strings.Contains(payload, "%") {
+		if unesc, err := url.PathUnescape(payload); err == nil {
+			payload = strings.TrimSpace(unesc)
+		}
+	}
+	dec, ok := tryBase64Decode(payload)
+	if !ok {
+		return ServerNode{}, errors.New("vpn://: некорректный base64")
+	}
+	dec = trimInputText(dec)
+	if !strings.Contains(dec, "[Interface]") || !strings.Contains(dec, "[Peer]") {
+		return ServerNode{}, errors.New("vpn://: внутри ожидается конфиг WireGuard/AmneziaWG ([Interface] и [Peer])")
+	}
+	return parseWGIni(dec, rawName)
+}
+
+var awgAllowedKeys = map[string]string{
+	"jc":                     "jc",
+	"jmin":                   "jmin",
+	"jmax":                   "jmax",
+	"s1":                     "s1",
+	"s2":                     "s2",
+	"s3":                     "s3",
+	"s4":                     "s4",
+	"h1":                     "h1",
+	"h2":                     "h2",
+	"h3":                     "h3",
+	"h4":                     "h4",
+	"i1":                     "i1",
+	"i2":                     "i2",
+	"i3":                     "i3",
+	"i4":                     "i4",
+	"i5":                     "i5",
+	"headerprotectionkey":    "header_protection_key",
+	"contentpaddingaddition": "content_padding_addition",
+	"rekeyaftertime":         "rekey_after_time",
+	"rekeytimeout":           "rekey_timeout",
+	"rejectaftertime":        "reject_after_time",
+	"keepalivetimeout":       "keepalive_timeout",
+	"maxhandshakeattempts":   "max_handshake_attempts",
+	"randomtrailers":         "random_trailers",
+	"disablecookies":         "disable_cookies",
+}
+
+func formatAWGValue(uapiKey, raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	switch uapiKey {
+	case "header_protection_key":
+		hexKey, err := wgKeyToHex(v)
+		if err != nil {
+			return "", fmt.Errorf("AmneziaWG HeaderProtectionKey: %w", err)
+		}
+		return hexKey, nil
+	case "content_padding_addition", "rekey_after_time", "rekey_timeout",
+		"reject_after_time", "keepalive_timeout", "max_handshake_attempts":
+		a, b, hasDash := strings.Cut(v, "-")
+		lo, err := strconv.ParseUint(strings.TrimSpace(a), 10, 32)
+		if err != nil {
+			return "", fmt.Errorf("AmneziaWG %s: некорректный диапазон %q", uapiKey, v)
+		}
+		hi := lo
+		if hasDash {
+			hi, err = strconv.ParseUint(strings.TrimSpace(b), 10, 32)
+			if err != nil || hi < lo {
+				return "", fmt.Errorf("AmneziaWG %s: некорректный диапазон %q", uapiKey, v)
+			}
+			return fmt.Sprintf("%d-%d", lo, hi), nil
+		}
+		return fmt.Sprintf("%d", lo), nil
+	case "random_trailers", "disable_cookies":
+		switch strings.ToLower(v) {
+		case "1", "t", "true", "yes", "on":
+			return "true", nil
+		case "0", "f", "false", "no", "off":
+			return "false", nil
+		default:
+			return "", fmt.Errorf("AmneziaWG %s: ожидается true/false или on/off (получено %q)", uapiKey, v)
+		}
+	default:
+		return v, nil
+	}
 }
 
 func parseWGIni(raw, fallbackName string) (ServerNode, error) {
@@ -580,8 +661,13 @@ func parseWGIni(raw, fallbackName string) (ServerNode, error) {
 					mtu = int32(n)
 				}
 			default:
-				if awgAllowedKeys[k] && v != "" {
-					awgMap[k] = v
+				normKey := strings.ReplaceAll(strings.ReplaceAll(k, "_", ""), "-", "")
+				if uapiKey, ok := awgAllowedKeys[normKey]; ok && v != "" {
+					fmtVal, ferr := formatAWGValue(uapiKey, v)
+					if ferr != nil {
+						return ServerNode{}, ferr
+					}
+					awgMap[uapiKey] = fmtVal
 				}
 			}
 		case "peer":
