@@ -570,6 +570,7 @@ var ROUTE_CHIPS = [
 	['site:ru', 'Russian websites'],
 	['censored:ru', 'Blocked in RU'],
 	['geosite:ru-whitelist', 'RU whitelists'],
+	['geosite:ru-geoblock', 'RU geoblock'],
 	['geosite:ir', 'Iran'],
 	['cat:ads', 'Ads']
 ];
@@ -1043,7 +1044,8 @@ return view.extend({
 				ru: tr('Russian websites'),
 				refilter: tr('Blocked in Russia (Re-filter)'),
 				ir: tr('Iranian websites'),
-				whitelist: tr('Russian whitelists')
+				whitelist: tr('Russian whitelists'),
+				geoblock: tr('RU geoblock')
 			};
 
 			var routes = (st.routes && st.routes.length) ? st.routes : [];
@@ -1653,7 +1655,8 @@ return view.extend({
 				ru: tr('Russian websites'),
 				refilter: tr('Blocked in Russia (Re-filter)'),
 				ir: tr('Iranian websites'),
-				whitelist: tr('Russian whitelists')
+				whitelist: tr('Russian whitelists'),
+				geoblock: tr('RU geoblock')
 			};
 
 			var whoHtml =

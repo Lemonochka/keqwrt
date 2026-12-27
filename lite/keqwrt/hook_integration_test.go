@@ -40,7 +40,7 @@ func (p *testHookProvider) Has(isIP bool, _, code string) bool {
 		return false
 	}
 	switch strings.ToUpper(code) {
-	case "ADS", "RU-DIRECT", "REFILTER", "IR", "RU-WHITELIST", "AI", "STREAMING",
+	case "ADS", "RU-DIRECT", "REFILTER", "IR", "RU-WHITELIST", "RU-GEOBLOCK", "AI", "STREAMING",
 		"MESSAGING", "SOCIAL", "GAMING", "BANKS", "GOSUSLUGI", "DEV", "TORRENT",
 		"YOUTUBE", "DISCORD", "TELEGRAM", "META", "GOOGLE":
 		return true
@@ -67,6 +67,8 @@ func (p *testHookProvider) MatchKey(_, code, _ string) (func(string) bool, bool)
 		return func(s string) bool { return strings.HasSuffix(s, "youtube.com") }, true
 	case "RU-DIRECT", "RU-WHITELIST":
 		return func(s string) bool { return strings.HasSuffix(s, ".ru") }, true
+	case "RU-GEOBLOCK":
+		return func(s string) bool { return strings.HasSuffix(s, "amd.com") }, true
 	case "TORRENT":
 		return func(s string) bool { return strings.HasSuffix(s, "rutracker.org") }, true
 	default:

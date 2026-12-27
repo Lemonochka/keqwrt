@@ -72,7 +72,7 @@ func (s *State) SetDpiReflex(on bool) {
 type RouteEntry struct {
 	ID         string   `json:"id"`
 	Kind       string   `json:"kind"`               // preset | rule
-	PresetID   string   `json:"presetId,omitempty"` // ads | ru | refilter | ir | whitelist
+	PresetID   string   `json:"presetId,omitempty"` // ads | ru | refilter | ir | whitelist | geoblock
 	Name       string   `json:"name,omitempty"`
 	Devices    []string `json:"devices,omitempty"`
 	AllTraffic bool     `json:"allTraffic,omitempty"`
@@ -944,6 +944,9 @@ func (s *State) normalizeRoutes() {
 			case "whitelist":
 				rt.ID = "p_whitelist"
 				defOut = "direct"
+			case "geoblock":
+				rt.ID = "p_geoblock"
+				defOut = "proxy"
 			default:
 				continue
 			}

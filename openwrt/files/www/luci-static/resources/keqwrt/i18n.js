@@ -111,6 +111,7 @@ var russian = Object.assign(Object.create(null), {
 	'Development and cloud': 'Разработка и облака',
 	'Blocked in RU': 'Заблокировано в РФ',
 	'RU whitelists': 'Белые списки РФ',
+	'RU geoblock': 'Геоблок РФ',
 	'Iran': 'Иран',
 	'Ads': 'Реклама',
 	'Bypass sudden blocks': 'Обход блокировки',

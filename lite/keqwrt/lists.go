@@ -256,6 +256,9 @@ var seedSites = map[string][]string{
 		"domain:yandex.ru", "domain:ya.ru", "domain:vk.com", "domain:mail.ru",
 		"domain:ozon.ru", "domain:wildberries.ru", "domain:rzd.ru",
 	},
+	"RU-GEOBLOCK": {
+		"domain:amd.com", "domain:activestate.com", "domain:grammarly.com", "domain:intercom.io",
+	},
 	"RU-BANKS": {
 		"domain:sberbank.ru", "domain:sber.ru", "domain:tbank.ru", "domain:tinkoff.ru",
 		"domain:vtb.ru", "domain:alfabank.ru", "domain:gazprombank.ru", "domain:raiffeisen.ru",
@@ -872,6 +875,8 @@ func PresetTokens(presetID string) []string {
 		return []string{"geosite:ir", "geoip:ir"}
 	case "whitelist":
 		return []string{"geosite:ru-whitelist"}
+	case "geoblock":
+		return []string{"geosite:ru-geoblock"}
 	default:
 		return nil
 	}
@@ -889,6 +894,8 @@ func PresetDefaultTitle(presetID string) string {
 		return "Иранские сайты"
 	case "whitelist":
 		return "Белые списки РФ"
+	case "geoblock":
+		return "Геоблок РФ"
 	default:
 		return presetID
 	}
