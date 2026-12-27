@@ -2,6 +2,7 @@ package keqwrt
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -672,6 +673,55 @@ func buildServerOutboundWithStrategy(tag string, srv *ServerNode, ipv6 bool) (*c
 	}
 }
 
+// parseVLESSEncryption splits Xray's mlkem768x25519plus string into vless.Account fields.
+func parseVLESSEncryption(raw string) (enc string, xorMode, seconds uint32, padding string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "none") {
+		return "none", 0, 0, "", nil
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) < 4 || parts[0] != "mlkem768x25519plus" {
+		return "", 0, 0, "", fmt.Errorf("VLESS: неподдерживаемое шифрование %q", raw)
+	}
+	switch parts[1] {
+	case "native":
+		xorMode = 0
+	case "xorpub":
+		xorMode = 1
+	case "random":
+		xorMode = 2
+	default:
+		return "", 0, 0, "", fmt.Errorf("VLESS: неизвестный режим шифрования %q", parts[1])
+	}
+	switch parts[2] {
+	case "1rtt":
+		seconds = 0
+	case "0rtt":
+		seconds = 1
+	default:
+		return "", 0, 0, "", fmt.Errorf("VLESS: неизвестный режим RTT %q", parts[2])
+	}
+	var padParts, keyParts []string
+	for _, r := range parts[3:] {
+		if len(keyParts) == 0 && len(r) < 20 {
+			if r == "" {
+				return "", 0, 0, "", errors.New("VLESS: пустой сегмент в encryption")
+			}
+			padParts = append(padParts, r)
+			continue
+		}
+		b, derr := base64.RawURLEncoding.DecodeString(r)
+		if derr != nil || (len(b) != 32 && len(b) != 1184) {
+			return "", 0, 0, "", errors.New("VLESS: некорректный ключ шифрования")
+		}
+		keyParts = append(keyParts, r)
+	}
+	if len(keyParts) == 0 {
+		return "", 0, 0, "", errors.New("VLESS: отсутствует ключ шифрования")
+	}
+	return strings.Join(keyParts, "."), xorMode, seconds, strings.Join(padParts, "."), nil
+}
+
 func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundHandlerConfig, error) {
 	sockOpt := &internet.SocketConfig{
 		Mark:           OutboundMark,
@@ -819,6 +869,10 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 		stream.SecuritySettings = []*serial.TypedMessage{tm}
 	}
 
+	enc, xorMode, encSeconds, encPadding, err := parseVLESSEncryption(srv.Encryption)
+	if err != nil {
+		return nil, err
+	}
 	flow := srv.Flow
 	if netType != "tcp" {
 		flow = ""
@@ -826,7 +880,10 @@ func buildVLESSOutbound(tag string, srv *ServerNode, ipv6 bool) (*core.OutboundH
 	acc := &vless.Account{
 		Id:         srv.UUID,
 		Flow:       flow,
-		Encryption: firstNonEmpty(srv.Encryption, "none"),
+		Encryption: enc,
+		XorMode:    xorMode,
+		Seconds:    encSeconds,
+		Padding:    encPadding,
 	}
 	outCfg := &vlessout.Config{
 		Vnext: &protocol.ServerEndpoint{
