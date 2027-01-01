@@ -88,6 +88,7 @@ var russian = Object.assign(Object.create(null), {
 	'Delete': 'Удалить',
 	'Proxy': 'Прокси',
 	'Another server': 'Другой сервер',
+	'Server not found. Using the main proxy.': 'Сервер не найден. Используется основной прокси.',
 	'Server': 'Сервер',
 	'Select server': 'Выберите сервер',
 	'Direct': 'Напрямую',

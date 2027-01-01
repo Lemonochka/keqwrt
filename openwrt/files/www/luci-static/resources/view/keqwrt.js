@@ -773,6 +773,18 @@ return view.extend({
 			return null;
 		}
 
+		function missingServerWarning(id, disabled) {
+			var subs = vm.data.state.subs || [];
+			var name = '';
+			for (var i = 0; i < subs.length; i++) {
+				var pin = subs[i].missingServers && subs[i].missingServers[id];
+				if (pin) { name = pin.name; break; }
+			}
+			return '<div style="flex-basis:100%;font-size:12px;color:var(--amber);overflow-wrap:anywhere">' +
+				'⚠ ' + (name ? esc(name) + ' — ' : '') +
+				(disabled ? tr('Server not found') : tr('Server not found. Using the main proxy.')) + '</div>';
+		}
+
 		function curServer() {
 			return findServer(vm.data.state.serverId) || allServers()[0] || null;
 		}
@@ -1060,15 +1072,12 @@ return view.extend({
 				return [r.target || '', true];
 			}
 
-			function renderRouteOutBadge(r) {
-				if (r.out === 'server') {
-					var targetSrv = findServer(r.serverId);
-					if (targetSrv) {
-						return '<button type="button" data-act="edit-route" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? 'var(--pri)' : 'var(--muted)') + '">' +
-							flagHtml(targetSrv.flag, true) +
-							'<span style="max-width:130px;overflow:hidden;text-overflow:ellipsis">' + esc(targetSrv.name) + '</span>' +
-						'</button>';
-					}
+			function renderRouteOutBadge(r, targetSrv) {
+				if (targetSrv) {
+					return '<button type="button" data-act="edit-route" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? 'var(--pri)' : 'var(--muted)') + '">' +
+						flagHtml(targetSrv.flag, true) +
+						'<span style="max-width:130px;overflow:hidden;text-overflow:ellipsis">' + esc(targetSrv.name) + '</span>' +
+					'</button>';
 				}
 				var info = OUT[r.out] || OUT.proxy;
 				return '<button type="button" data-act="edit-route" data-id="' + esc(r.id) + '" class="keq-btn" style="height:24px;padding:0 8px;font-size:12px;font-weight:600;color:' + (r.on ? info[1] : 'var(--muted)') + '" title="' + esc(tr('Edit route')) + '">' + info[0] + '</button>';
@@ -1078,6 +1087,7 @@ return view.extend({
 				var isPreset = r.kind === 'preset';
 				var tf = routeTitleAndFont(r);
 				var scopeNote = formatRouteScopeNote(r);
+				var targetSrv = r.out === 'server' ? findServer(r.serverId) : null;
 				var canMove = total > 1;
 				return '<div class="keq-row keq-rrow ' + (r.on ? '' : 'off') + '" ' +
 					(canMove ? 'draggable="true" ' : '') +
@@ -1096,10 +1106,11 @@ return view.extend({
 								'<button type="button" data-act="move-route" data-id="' + esc(r.id) + '" data-dir="down" ' + (idx === total - 1 ? 'disabled' : '') + ' class="keq-step-btn" title="' + esc(tr('Move down')) + '">' + ICONS.down + '</button>' +
 							'</span>'
 						) : '') +
-						renderRouteOutBadge(r) +
+						renderRouteOutBadge(r, targetSrv) +
 						'<button type="button" data-act="toggle-route" data-id="' + esc(r.id) + '" data-on="' + (!r.on) + '" class="keq-switch ' + (r.on ? 'on' : '') + '"></button>' +
 						(!isPreset ? '<button type="button" data-act="del-rule" data-id="' + esc(r.id) + '" class="keq-ibtn" style="width:24px;height:24px" title="' + esc(tr('Delete')) + '">' + ICONS.close + '</button>' : '') +
 					'</div>' +
+					(r.out === 'server' && !targetSrv ? missingServerWarning(r.serverId, !r.on) : '') +
 				'</div>';
 			}
 
@@ -1178,6 +1189,7 @@ return view.extend({
 						}).join('') +
 						'<button type="button" data-act="pick-dev-srv" data-id="' + esc(d.id) + '" class="' + (d.mode === 'server' ? 'on' : '') + '">' + srvBtnHtml + '</button>' +
 					'</div>' +
+					(d.mode === 'server' && !pinnedSrv ? missingServerWarning(d.serverId) : '') +
 				'</div>';
 			}
 
@@ -1725,7 +1737,7 @@ return view.extend({
 				'</div>';
 
 			var outOpts = [['proxy', tr('Proxy')]];
-			if (srvs.length > 0) outOpts.push(['server', tr('Another server')]);
+			if (srvs.length > 0 || d.serverId) outOpts.push(['server', tr('Another server')]);
 			outOpts.push(['direct', tr('Direct')], ['block', tr('Block')]);
 
 			var destHtml =
@@ -1736,6 +1748,7 @@ return view.extend({
 							return '<button type="button" data-act="rt-out" data-val="' + o[0] + '" class="' + (d.out === o[0] ? 'on' : '') + '">' + o[1] + '</button>';
 						}).join('') +
 					'</div>' +
+					(d.out === 'server' && !findServer(d.serverId) ? missingServerWarning(d.serverId, !d.on) : '') +
 					(d.out === 'server' && srvs.length ? (
 						'<div class="keq-srv-grid" style="padding:8px 0 0;max-height:190px;overflow-y:auto">' +
 							srvs.map(function(s) {
@@ -1853,11 +1866,13 @@ return view.extend({
 
 		function openDevServerPickerModal(dev) {
 			var srvs = allServers();
-			if (!srvs.length) {
+			var missing = dev.mode === 'server' && !findServer(dev.serverId);
+			if (!srvs.length && !missing) {
 				ui.addNotification(null, E('p', tr('Add a subscription or server first')), 'warning');
 				return;
 			}
 			openModal(dev.name + ' → ' + tr('Select server'),
+				(missing ? missingServerWarning(dev.serverId) : '') +
 				'<div class="keq-srv-grid" style="padding:2px 0;max-height:320px;overflow-y:auto">' +
 					srvs.map(function(s) {
 						var sel = dev.mode === 'server' && dev.serverId === s.id;
@@ -2783,6 +2798,13 @@ return view.extend({
 
 		renderAll();
 
+		function subscriptionsUpdatedAt() {
+			return (vm.data.state.subs || []).reduce(function(latest, sub) {
+				return Math.max(latest, sub.updatedAt || 0);
+			}, 0);
+		}
+
+		var pinTick = 0;
 		poll.add(function() {
 			if (vm.busy || vm.update.state === 'installing' || vm.update.state === 'waiting') return Promise.resolve();
 			if (vm.tab === 'conns') {
@@ -2792,6 +2814,23 @@ return view.extend({
 						if (r.live) vm.data.live = r.live;
 						patchConnsList(bodyEl.querySelector('#keq-conns-list'));
 					}
+				});
+			}
+			if (vm.tab === 'routing' || vm.tab === 'devices') {
+				var snapshot = vm.data;
+				var pins = vm.tab === 'routing'
+					? (snapshot.state.routes || []).some(function(r) { return r.out === 'server'; })
+					: (snapshot.devices || []).some(function(d) { return d.mode === 'server'; });
+				if (!pins || !subscriptionsUpdatedAt() || ++pinTick % 5 || modalHost.innerHTML || dragState.id) return Promise.resolve();
+				return callPollStatus().then(function(r) {
+					if (!r || r.subsUpdatedAt == null || r.subsUpdatedAt === subscriptionsUpdatedAt()) return;
+					return callGetOverview().then(function(full) {
+						if (full && full.state && vm.data === snapshot && !vm.busy && !modalHost.innerHTML && !dragState.id) {
+							vm.data = full;
+							vm.ruleHint = null;
+							renderAll();
+						}
+					});
 				});
 			}
 			if (vm.tab === 'servers') {
@@ -2814,7 +2853,7 @@ return view.extend({
 					var autoChanged = (r.autoSubId || '') !== (vm.data.state.autoSubId || '');
 					var pingUpdated = r.pingRev != null && r.pingRev !== vm.pingRev;
 					if (srvChanged) hideExitIpReveal();
-					if (srvChanged || autoChanged || pingUpdated) {
+					if (srvChanged || autoChanged || pingUpdated || (r.subsUpdatedAt != null && r.subsUpdatedAt !== subscriptionsUpdatedAt())) {
 						return callGetOverview().then(function(full) {
 							if (full && full.state) {
 								vm.data = full;

@@ -15,7 +15,7 @@ const baseclass = { extend: obj => obj };
 const i18n = load('keqwrt/i18n.js', { baseclass });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function panel(replies = {}) {
+function panel(replies = {}, initial, lang = 'ru') {
 	const pass = { value: '', focus() {} };
 	const calls = [], notices = [], downloads = [], declarations = [];
 	const error = { textContent: '' };
@@ -40,22 +40,23 @@ function panel(replies = {}) {
 			click() { downloads.push(this.download); }
 		};
 	}
+	let pollTick;
 	const page = load('view/keqwrt.js', {
 		window: { crypto: require('node:crypto').webcrypto, isSecureContext: true }, TextEncoder, TextDecoder,
-		view: baseclass, rpc, i18n, E, poll: { add() {} },
+		view: baseclass, rpc, i18n, E, poll: { add(fn) { pollTick = fn; } },
 		ui: { addNotification(_, content, level) { notices.push([level, content.textContent]); } },
-		document: { documentElement: { lang: 'ru', getAttribute: () => 'false' }, body: E(), createElement: E },
+		document: { documentElement: { lang, getAttribute: () => 'false' }, body: E(), createElement: E },
 		MutationObserver: class { observe() {} },
 		FileReader: class { readAsArrayBuffer(file) { this.result = file.bytes; this.onload(); } },
 		Blob, btoa, URL: { createObjectURL: () => 'blob:test' }, setTimeout() {}
 	});
-	const root = page.render([{
+	const root = page.render([initial || {
 		state: { routes: [{ id: 'r', target: 'example.org', devices: ['192.0.2.7'] }] },
 		devices: [{ id: '192.0.2.7', name: 'TV' }]
 	}]).children[1];
 	const [, , modal, file] = root.children;
-	async function settings() {
-		root.listeners.click({ target: { closest: () => ({ getAttribute: () => 'settings' }) } });
+	async function tab(name) {
+		root.listeners.click({ target: { closest: () => ({ getAttribute: () => name }) } });
 		await tick();
 	}
 	async function click(action, attrs = {}) {
@@ -71,7 +72,7 @@ function panel(replies = {}) {
 		file.listeners.change();
 		await tick();
 	}
-	return { calls, notices, downloads, declarations, error, modal, click, upload, settings, pass, body: root.children[1] };
+	return { calls, notices, downloads, declarations, error, modal, click, upload, tab, pollTick, settings: () => tab('settings'), pass, body: root.children[1] };
 }
 
 test('router file stays in browser until authenticated, wrong password can be retried', async () => {
@@ -117,6 +118,45 @@ test('every LuCI method and parameter is declared by rpcd and covered by the ACL
 		assert.equal(object, 'luci.keqwrt');
 		assert.ok(allowed.includes(method) && methods[method], method);
 		for (const key of params || []) assert.ok(Object.hasOwn(methods[method], key), method + '.' + key);
+	}
+});
+
+test('missing pins warn in both tabs and retain their selection until recovery', async () => {
+	for (const lang of ['ru', 'en']) {
+		const pin = { serverId: 'target' };
+		const view = {
+			state: {
+				subs: [{ id: 'one', name: 'Test', updatedAt: 1, servers: [{ id: 'main', name: 'WARP' }],
+					missingServers: { target: { name: '<AI>' } } }],
+				routes: [{ ...pin, id: 'r', name: 'AI', target: 'ai.example', out: 'server', on: true }]
+			},
+			devices: [{ ...pin, id: 'tv', name: 'TV', mode: 'server' }]
+		};
+		const restored = structuredClone(view);
+		restored.state.subs[0].servers.push({ id: 'target', name: 'EXPERIMENTAL' });
+		delete restored.state.subs[0].missingServers;
+		restored.state.subs[0].updatedAt = 2;
+		const p = panel({ save_route: view, poll_status: { subsUpdatedAt: 2 }, get_overview: restored }, view, lang);
+		const warning = lang === 'ru' ? /&lt;AI&gt; — Сервер не найден. Используется основной прокси/ :
+			/&lt;AI&gt; — Server not found. Using the main proxy/;
+		await p.tab('routing');
+		assert.match(p.body.innerHTML, warning);
+		await p.click('edit-route', { 'data-id': 'r' });
+		assert.match(p.modal.innerHTML, warning);
+		await p.click('save-route');
+		assert.deepEqual(p.calls.at(-1).slice(-3), ['server', 'target', true]);
+		await p.tab('devices');
+		assert.match(p.body.innerHTML, warning);
+		await p.click('pick-dev-srv', { 'data-id': 'tv' });
+		assert.match(p.modal.innerHTML, warning);
+		await p.click('close-modal');
+		for (let i = 0; i < 5; i++) await p.pollTick();
+		assert.deepEqual(p.calls.slice(-2), [['poll_status'], ['get_overview']]);
+		for (const tab of ['devices', 'routing']) {
+			await p.tab(tab);
+			assert.doesNotMatch(p.body.innerHTML, warning);
+			assert.match(p.body.innerHTML, /EXPERIMENTAL/);
+		}
 	}
 });
 
