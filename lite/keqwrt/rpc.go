@@ -387,12 +387,13 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			return nil, err
 		}
 		return map[string]interface{}{
-			"vpnOn":     st.VpnOn,
-			"serverId":  st.ServerID,
-			"autoSubId": st.AutoSubID,
-			"pingRev":   rev,
-			"pinging":   pinging,
-			"live":      QueryDaemonStatus(sockPath),
+			"vpnOn":         st.VpnOn,
+			"serverId":      st.ServerID,
+			"autoSubId":     st.AutoSubID,
+			"subsUpdatedAt": st.subscriptionsUpdatedAt(),
+			"pingRev":       rev,
+			"pinging":       pinging,
+			"live":          QueryDaemonStatus(sockPath),
 		}, nil
 
 	case "toggle_vpn":
@@ -556,7 +557,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 			ApplyPingsCache(st, sockPath)
 			prevSrv := st.ServerID
 			if subURL != "" {
-				keepSubscriptionIDs(st, nil, &fetchedSub)
+				keepSubscriptionIDs(st, Subscription{}, &fetchedSub)
 				idx := len(st.Subs)
 				for i := range st.Subs {
 					if st.Subs[i].ID == "manual" {
@@ -964,11 +965,7 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		if err != nil {
 			return nil, err
 		}
-		if out == "server" {
-			if serverID == "" || stCheck.FindServer(serverID) == nil {
-				return nil, errors.New("выберите сервер для маршрута")
-			}
-		} else {
+		if out != "server" {
 			serverID = ""
 			if out != "proxy" && out != "direct" && out != "block" {
 				out = "proxy"
@@ -1021,7 +1018,12 @@ func HandleRPC(method string, payload []byte, statePath, listsDir, sockPath stri
 		var vpnOn bool
 		_, err = ModifyState(statePath, func(st *State) error {
 			onVal := true
-			if existingIdx := findRouteIndex(st, id); existingIdx >= 0 {
+			existingIdx := findRouteIndex(st, id)
+			if out == "server" && (serverID == "" || (st.FindServer(serverID) == nil &&
+				(existingIdx < 0 || st.Routes[existingIdx].ServerID != serverID))) {
+				return errors.New("выберите сервер для маршрута")
+			}
+			if existingIdx >= 0 {
 				onVal = boolVal("on", st.Routes[existingIdx].On)
 				prevOut := st.Routes[existingIdx].Out
 				updated := RouteEntry{

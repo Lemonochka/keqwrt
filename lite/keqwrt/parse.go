@@ -869,15 +869,20 @@ func dedupeServers(servers []ServerNode, preferredIDs map[string]bool) []ServerN
 }
 
 func preferredServerIDSet(st *State) map[string]bool {
+	m := pinnedServerIDs(st)
+	if st != nil && st.ServerID != "" {
+		m[st.ServerID] = true
+	}
+	return m
+}
+
+func pinnedServerIDs(st *State) map[string]bool {
 	m := map[string]bool{}
 	if st == nil {
 		return m
 	}
-	if st.ServerID != "" {
-		m[st.ServerID] = true
-	}
 	for _, rt := range st.Routes {
-		if rt.ServerID != "" {
+		if rt.Out == "server" && rt.ServerID != "" {
 			m[rt.ServerID] = true
 		}
 	}
@@ -889,11 +894,23 @@ func preferredServerIDSet(st *State) map[string]bool {
 	return m
 }
 
-// IDs are used by routes, device pins and the active selection. A short ID
-// derived from a title and only some transport fields isn't a connection key.
-// Reserve unchanged connections before assigning IDs to new entries, so a
-// provider's reorder, relabel or insertion cannot move an existing binding.
-func keepSubscriptionIDs(st *State, prev []ServerNode, next *Subscription) {
+func uniqueServerNames(nodes []ServerNode) map[string]int {
+	names := make(map[string]int, len(nodes))
+	for i := range nodes {
+		name := strings.TrimSpace(nodes[i].Name)
+		if name == "" {
+			continue
+		}
+		if _, exists := names[name]; exists {
+			names[name] = -1
+		} else {
+			names[name] = i
+		}
+	}
+	return names
+}
+
+func keepSubscriptionIDs(st *State, prev Subscription, next *Subscription) {
 	used := make(map[string]bool)
 	if st != nil {
 		for _, sub := range st.Subs {
@@ -901,26 +918,71 @@ func keepSubscriptionIDs(st *State, prev []ServerNode, next *Subscription) {
 				for i := range sub.Servers {
 					used[sub.Servers[i].ID] = true
 				}
+				for id := range sub.Missing {
+					used[id] = true
+				}
 			}
 		}
 	}
-	byKey := make(map[string]string, len(prev))
-	for i := range prev {
-		byKey[sameServerKey(&prev[i])] = prev[i].ID
+	pinned := pinnedServerIDs(st)
+	byKey := make(map[string]string, len(prev.Servers))
+	pending := make(map[string]missingServer)
+	for id, pin := range prev.Missing {
+		if pinned[id] {
+			pending[id] = pin
+			byKey[pin.Key] = id
+		}
 	}
-	var fresh []int
-	for i := range next.Servers {
-		n := &next.Servers[i]
-		if len(byKey) != 0 {
+	var oldNames map[string]int
+	for i := range prev.Servers {
+		n := &prev.Servers[i]
+		key := sameServerKey(n)
+		byKey[key] = n.ID
+		if pinned[n.ID] {
+			if oldNames == nil {
+				oldNames = uniqueServerNames(prev.Servers)
+			}
+			name := strings.TrimSpace(n.Name)
+			pending[n.ID] = missingServer{Name: name, Key: key, ExactOnly: name == "" || oldNames[name] < 0}
+		}
+	}
+
+	// Reserve exact matches before trying names. Never take another pin or the active selection.
+	matched := make([]bool, len(next.Servers))
+	if len(byKey) > 0 {
+		for i := range next.Servers {
+			n := &next.Servers[i]
 			if id := byKey[sameServerKey(n)]; id != "" && !used[id] {
-				n.ID = id
-				used[id] = true
+				n.ID, used[id], matched[i] = id, true, true
+				delete(pending, id)
+			}
+		}
+	}
+	if len(pending) > 0 {
+		names := uniqueServerNames(next.Servers)
+		counts := map[string]int{}
+		for _, pin := range pending {
+			counts[pin.Name]++
+		}
+		for id, pin := range pending {
+			used[id] = true
+			i, ok := names[pin.Name]
+			if pin.ExactOnly || counts[pin.Name] != 1 || !ok || i < 0 {
 				continue
 			}
+			n := &next.Servers[i]
+			if matched[i] && (pinned[n.ID] || n.ID == st.ServerID) {
+				continue
+			}
+			n.ID, matched[i] = id, true
+			delete(pending, id)
 		}
-		fresh = append(fresh, i)
+		next.Missing = pending
 	}
-	for _, i := range fresh {
+	for i := range next.Servers {
+		if matched[i] {
+			continue
+		}
 		n := &next.Servers[i]
 		if used[n.ID] {
 			base := computeServerNodeID(n)
@@ -948,7 +1010,7 @@ func mergeRefreshedSubscription(prev, next Subscription, st *State) Subscription
 		next.AutoUpdate = prev.AutoUpdate
 	}
 	// fetchSubscription already deduplicates entries through ParseInput.
-	keepSubscriptionIDs(st, prev.Servers, &next)
+	keepSubscriptionIDs(st, prev, &next)
 	return next
 }
 

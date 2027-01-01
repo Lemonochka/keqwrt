@@ -450,12 +450,13 @@ func (rt *DaemonRuntime) writePollSnapshot() {
 	st := rt.cachedState()
 	pc := rt.cachedPings()
 	payload := map[string]interface{}{
-		"vpnOn":     st.VpnOn,
-		"serverId":  st.ServerID,
-		"autoSubId": st.AutoSubID,
-		"pingRev":   pc.Rev,
-		"pinging":   pc.Pinging || rt.pingRunning.Load(),
-		"live":      rt.liveStatusSnapshot(),
+		"vpnOn":         st.VpnOn,
+		"serverId":      st.ServerID,
+		"autoSubId":     st.AutoSubID,
+		"subsUpdatedAt": st.subscriptionsUpdatedAt(),
+		"pingRev":       pc.Rev,
+		"pinging":       pc.Pinging || rt.pingRunning.Load(),
+		"live":          rt.liveStatusSnapshot(),
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {

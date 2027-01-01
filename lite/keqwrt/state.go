@@ -136,18 +136,33 @@ type UserRule struct {
 }
 
 type Subscription struct {
-	ID         string           `json:"id"`
-	Name       string           `json:"name"`
-	CustomName bool             `json:"customName,omitempty"`
-	AutoUpdate string           `json:"autoUpdate,omitempty"` // "" / provider | 6h | 24h | off
-	URL        string           `json:"url,omitempty"`
-	HWID       subscriptionHWID `json:"hwid,omitzero"`
-	UsedBytes  int64            `json:"usedBytes,omitempty"`
-	Total      int64            `json:"totalBytes,omitempty"`
-	Expire     int64            `json:"expire,omitempty"`
-	IntervalH  int              `json:"intervalH,omitempty"`
-	UpdatedAt  int64            `json:"updatedAt,omitempty"`
-	Servers    []ServerNode     `json:"servers"`
+	ID         string                   `json:"id"`
+	Name       string                   `json:"name"`
+	CustomName bool                     `json:"customName,omitempty"`
+	AutoUpdate string                   `json:"autoUpdate,omitempty"` // "" / provider | 6h | 24h | off
+	URL        string                   `json:"url,omitempty"`
+	HWID       subscriptionHWID         `json:"hwid,omitzero"`
+	UsedBytes  int64                    `json:"usedBytes,omitempty"`
+	Total      int64                    `json:"totalBytes,omitempty"`
+	Expire     int64                    `json:"expire,omitempty"`
+	IntervalH  int                      `json:"intervalH,omitempty"`
+	UpdatedAt  int64                    `json:"updatedAt,omitempty"`
+	Servers    []ServerNode             `json:"servers"`
+	Missing    map[string]missingServer `json:"missingServers,omitempty"`
+}
+
+type missingServer struct {
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+	ExactOnly bool   `json:"exactOnly,omitempty"`
+}
+
+func (s *State) subscriptionsUpdatedAt() int64 {
+	var latest int64
+	for i := range s.Subs {
+		latest = max(latest, s.Subs[i].UpdatedAt)
+	}
+	return latest
 }
 
 func (sub Subscription) EffectiveUpdateInterval() time.Duration {
@@ -539,6 +554,19 @@ func (s *State) normalize() {
 	s.normalizeRoutes()
 	hasManual := false
 	seenNodeIDs := map[string]bool{}
+	var pinned map[string]bool
+	for _, sub := range s.Subs {
+		if len(sub.Missing) > 0 && pinned == nil {
+			pinned = pinnedServerIDs(s)
+		}
+		for id := range sub.Missing {
+			if pinned[id] {
+				seenNodeIDs[id] = true
+			} else {
+				delete(sub.Missing, id)
+			}
+		}
+	}
 	for i := range s.Subs {
 		if s.Subs[i].Servers == nil {
 			s.Subs[i].Servers = []ServerNode{}

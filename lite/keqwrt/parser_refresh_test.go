@@ -84,6 +84,104 @@ func TestRefreshRebuildActive(t *testing.T) {
 	}
 }
 
+func TestRefreshPinnedServers(t *testing.T) {
+	const main = importLink + "#WARP"
+	link := func(port, name string) string {
+		return strings.Replace(importLink, ":443", ":"+port, 1) + "#" + name
+	}
+	const dev = "192.168.1.3"
+	for _, auto := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto=%t", auto), func(t *testing.T) {
+			body := main + "\n" + link("444", "AI") + "\n" + link("445", "TV")
+			path, sock, st := refreshFixture(t, body, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+			a, b := st.Subs[0].Servers[1].ID, st.Subs[0].Servers[2].ID
+			st.Routes = append(st.Routes, RouteEntry{ID: "pin", Name: "AI", Target: "ai.example", Out: "server", ServerID: a, On: true})
+			st.DevModes[dev] = "server:" + b
+			if err := SaveState(path, st); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			refresh := func(next string, aiPort, tvPort int) {
+				t.Helper()
+				body = main + next
+				if auto {
+					now = now.Add(24 * time.Hour)
+					if n, changed, _ := RefreshOverdueSubscriptions(path, sock, now); n != 1 || changed {
+						t.Fatalf("auto refresh: %d %v", n, changed)
+					}
+				} else if _, err := HandleRPC("refresh_sub", []byte(`{"id":"one"}`), path, filepath.Dir(path), sock); err != nil {
+					t.Fatal(err)
+				}
+				cur, err := LoadState(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rt := cur.Routes[findRouteIndex(cur, "pin")]
+				if rt.Out != "server" || rt.ServerID != a || cur.DevModes[dev] != "server:"+b {
+					t.Fatal("lost saved pin")
+				}
+				for id, port := range map[string]int{a: aiPort, b: tvPort} {
+					n := cur.FindServer(id)
+					if port == 0 && n != nil || port != 0 && (n == nil || int(n.Port) != port) {
+						t.Fatalf("%s: expected port %d, got %+v", id, port, n)
+					}
+				}
+				if (cur.RouteVerdictLabel(rt) == "proxy") != (aiPort == 0) {
+					t.Fatal("wrong fallback")
+				}
+			}
+			refresh("\n"+link("446", "TV")+"\n"+link("447", "AI"), 447, 446)
+			refresh("", 0, 0)
+			refresh("", 0, 0)
+			refresh("\n"+link("448", "AI")+"\n"+link("449", "AI")+"\n"+link("446", "Renamed"), 0, 446)
+			refresh("\n"+link("448", "AI")+"\n"+link("450", "Renamed"), 448, 450)
+		})
+	}
+}
+
+func TestMissingPinIsolation(t *testing.T) {
+	const dev = "192.168.1.3"
+	const a, b = refreshLink + "a.example#Same", refreshLink + "b.example#Same"
+	body := b
+	path, sock, st := refreshFixture(t, a+"\n"+b, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, body)
+	})
+	id := st.Subs[0].Servers[0].ID
+	st.DevModes[dev] = "server:" + id
+	st.Routes = append(st.Routes, RouteEntry{ID: "pin", Target: "ai.example", Out: "server", ServerID: id})
+	if err := SaveState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, args string) *State {
+		t.Helper()
+		if _, err := HandleRPC(method, []byte(args), path, filepath.Dir(path), sock); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := LoadState(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cur
+	}
+	cur := call("refresh_sub", `{"id":"one"}`)
+	if cur.FindServer(id) != nil || !cur.Subs[0].Missing[id].ExactOnly {
+		t.Fatal("an existing namesake must not inherit the missing pin")
+	}
+	cur = call("add_input", `{"text":"`+a+`"}`)
+	if cur.FindServer(id) != nil {
+		t.Fatal("manual copy took a subscription pin")
+	}
+	call("save_route", `{"id":"pin","target":"changed.example","out":"server","serverId":"`+id+`"}`)
+	cur = call("set_device", `{"id":"`+dev+`","mode":"rules"}`)
+	if len(cur.Subs[0].Missing) != 1 {
+		t.Fatal("editing a route or removing one pin cleared a shared binding")
+	}
+	cur = call("save_route", `{"id":"pin","target":"changed.example","out":"proxy"}`)
+	if len(cur.Subs[0].Missing) != 0 {
+		t.Fatal("unused pin retained")
+	}
+}
+
 func TestRefreshDiscardsStaleIdentity(t *testing.T) {
 	paths := make(chan string, 1)
 	// Simulate a user saving another identity while the old request is in flight.
