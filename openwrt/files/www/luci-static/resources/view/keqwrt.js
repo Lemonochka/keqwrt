@@ -561,6 +561,7 @@ var ROUTE_CHIPS = [
 	['cat:ai', 'AI services'],
 	['cat:streaming', 'Video and music'],
 	['cat:messengers', 'Messengers'],
+	['geoip:tor, geosite:tor, geosite:torproject', 'Tor'],
 	['cat:social', 'Social networks'],
 	['cat:gaming', 'Games'],
 	['cat:ru-banks', 'Banks'],
@@ -1713,7 +1714,7 @@ return view.extend({
 					(!d.allTraffic ? (
 						'<div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px">' +
 							ROUTE_CHIPS.map(function(ch) {
-								var on = tokensLower.indexOf(ch[0]) >= 0;
+								var on = parseTargetTokenSet(ch[0]).every(function(t) { return tokensLower.indexOf(t) >= 0; });
 								return '<button type="button" data-act="rt-chip" data-tok="' + esc(ch[0]) + '" data-label="' + esc(tr(ch[1])) + '" class="keq-chip ' + (on ? 'on' : '') + '">' + esc(tr(ch[1])) + '</button>';
 							}).join('') +
 						'</div>' +
@@ -2367,16 +2368,17 @@ return view.extend({
 			}
 			if (act === 'rt-chip' && vm.routeDraft) {
 				syncRouteDraftInputs();
-				var tok = actEl.getAttribute('data-tok');
+				var chipTokens = parseTargetTokenSet(actEl.getAttribute('data-tok'));
 				var chipLabel = actEl.getAttribute('data-label') || '';
 				var curTokens = parseTargetTokenSet(vm.routeDraft.target);
-				var existingIdx = curTokens.findIndex(function(t) { return t.toLowerCase() === tok.toLowerCase(); });
-				if (existingIdx >= 0) {
-					curTokens.splice(existingIdx, 1);
+				var lower = curTokens.map(function(t) { return t.toLowerCase(); });
+				var missing = chipTokens.filter(function(t) { return lower.indexOf(t) < 0; });
+				if (!missing.length) {
+					curTokens = curTokens.filter(function(t) { return chipTokens.indexOf(t.toLowerCase()) < 0; });
 					if (vm.routeDraft.name === chipLabel && curTokens.length === 0) vm.routeDraft.name = '';
 				} else {
-					curTokens.push(tok);
-					if (!vm.routeDraft.name.trim() && curTokens.length === 1) vm.routeDraft.name = chipLabel;
+					if (!vm.routeDraft.name.trim() && !curTokens.length) vm.routeDraft.name = chipLabel;
+					curTokens = curTokens.concat(missing);
 				}
 				vm.routeDraft.target = curTokens.join(', ');
 				renderRouteModal();

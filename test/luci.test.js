@@ -121,6 +121,31 @@ test('every LuCI method and parameter is declared by rpcd and covered by the ACL
 	}
 });
 
+test('Tor toggles its IP and domain lists together without replacing other targets', async () => {
+	const tokens = 'geoip:tor, geosite:tor, geosite:torproject';
+	const chip = { 'data-tok': tokens, 'data-label': 'Tor' };
+	const p = panel();
+	await p.click('open-route-modal');
+	assert.ok(p.modal.innerHTML.includes('data-tok="' + tokens + '" data-label="Tor"'));
+	await p.click('rt-chip', chip);
+	assert.match(p.modal.innerHTML, /class="keq-chip on">Tor<\/button>/);
+	assert.equal(p.calls.length, 0);
+	await p.click('save-route');
+	assert.equal(p.calls[0][4], 'Tor');
+	assert.equal(p.calls[0][7], tokens);
+	assert.equal(p.calls[0][10], 'proxy');
+
+	const edit = panel({}, { state: { routes: [{ id: 'r', name: 'Custom', target: 'example.org, GeoIP:Tor', out: 'direct' }] } });
+	await edit.click('edit-route', { 'data-id': 'r' });
+	await edit.click('rt-chip', chip);
+	assert.match(edit.modal.innerHTML, />example.org, GeoIP:Tor, geosite:tor, geosite:torproject<\/textarea>/);
+	await edit.click('rt-chip', chip);
+	await edit.click('save-route');
+	assert.equal(edit.calls[0][4], 'Custom');
+	assert.equal(edit.calls[0][7], 'example.org');
+	assert.equal(edit.calls[0][10], 'direct');
+});
+
 test('missing pins warn in both tabs and retain their selection until recovery', async () => {
 	for (const lang of ['ru', 'en']) {
 		const pin = { serverId: 'target' };
