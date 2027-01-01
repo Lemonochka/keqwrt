@@ -18,7 +18,7 @@ import (
 	"unicode/utf8"
 )
 
-const clientUserAgent = "keqwrt/0.2.5 (Xray)"
+const clientUserAgent = "keqwrt/0.2.6 (Xray)"
 
 // A UTF-8 BOM belongs to the text envelope, not the first URI or INI section.
 func trimInputText(s string) string {
